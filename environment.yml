@@ -1,0 +1,27 @@
+name: skin-disease-detection
+channels:
+  - pytorch
+  - conda-forge
+dependencies:
+  - python=3.11
+  - pip
+  - pytorch
+  - torchvision
+  - numpy
+  - pandas
+  - pillow
+  - opencv
+  - scikit-learn
+  - matplotlib
+  - seaborn
+  - tqdm
+  - pyyaml
+  - tensorboard
+  - fastapi
+  - uvicorn
+  - requests
+  - pip:
+      - gradio>=3.30.0
+      - python-multipart>=0.0.6
+      - pytest>=7.2.0
+      - pytest-cov>=4.0.0

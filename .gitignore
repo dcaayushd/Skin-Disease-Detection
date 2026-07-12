@@ -1,0 +1,45 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+venv/
+env/
+ENV/
+
+# PyTorch
+*.pth
+*.pt
+
+# Jupyter
+.ipynb_checkpoints/
+*.ipynb
+
+# IDE
+.vscode/
+.idea/
+*.swp
+
+# Data
+data/raw/*
+data/processed/*
+!data/.gitkeep
+
+# Models
+models/checkpoints/*
+models/exports/*
+models/logs/*
+!models/.gitkeep
+
+# Logs
+*.log
+logs/
+output/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Kaggle
+kaggle.json
