@@ -183,7 +183,6 @@ class GaussianBlur:
 
     def __call__(self, img: torch.Tensor) -> torch.Tensor:
         """Apply Gaussian blur to tensor image."""
-        import torchvision.transforms.functional as TF
         sigma = torch.empty(1).uniform_(self.sigma[0], self.sigma[1]).item()
         return TF.gaussian_blur(img, kernel_size=5, sigma=sigma)
 

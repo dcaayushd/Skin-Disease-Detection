@@ -14,8 +14,6 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from src.data.dataset import SkinDiseaseDataset
 from src.data.transforms import (
     get_transforms,
-    get_train_transforms,
-    get_val_transforms,
     Cutout,
     Mixup
 )

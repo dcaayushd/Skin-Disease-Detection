@@ -8,16 +8,13 @@ from pathlib import Path
 
 import torch
 import torch.nn as nn
-from torch.utils.data import DataLoader, TensorDataset
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from src.training.optimizer import get_optimizer, LossWeights
-from src.training.scheduler import get_scheduler, CosineAnnealingWarmRestarts
+from src.training.scheduler import get_scheduler
 from src.training.callbacks import (
     EarlyStopping,
-    ModelCheckpoint,
-    TensorBoardCallback,
     CSVLogger,
     get_callbacks
 )
@@ -212,6 +209,8 @@ class TestTrainingIntegration(unittest.TestCase):
             loss.backward()
             optimizer.step()
             scheduler.step(0.5)
+
+        self.assertLess(optimizer.param_groups[0]["lr"], initial_lr)
 
     def test_callback_chain(self):
         """Test callback chain works correctly."""

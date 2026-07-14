@@ -1,6 +1,5 @@
 """Model Evaluator Class"""
 
-import os
 from pathlib import Path
 from typing import Dict, Any, Optional, List
 import json
@@ -18,10 +17,7 @@ class ModelEvaluator:
     """Comprehensive model evaluation."""
 
     def __init__(
-        self,
-        model: nn.Module,
-        device: str = 'cuda',
-        class_names: Optional[List[str]] = None
+        self, model: nn.Module, device: str = 'cuda', class_names: Optional[List[str]] = None
     ):
         """Initialize evaluator.
 
@@ -35,11 +31,7 @@ class ModelEvaluator:
         self.class_names = class_names or MetricsCalculator.CLASS_NAMES
         self.metrics_calc = MetricsCalculator(self.class_names)
 
-    def evaluate(
-        self,
-        data_loader: DataLoader,
-        return_predictions: bool = False
-    ) -> Dict[str, Any]:
+    def evaluate(self, data_loader: DataLoader, return_predictions: bool = False) -> Dict[str, Any]:
         """Evaluate model on a data loader.
 
         Args:
@@ -60,7 +52,7 @@ class ModelEvaluator:
                 inputs = inputs.to(self.device)
 
                 outputs = self.model(inputs)
-                probs = torch.softmax(outputs, dim=1)
+                probs = torch.softmax(outputs / getattr(self.model, "temperature", 1.0), dim=1)
                 _, preds = torch.max(outputs, 1)
 
                 all_preds.extend(preds.cpu().numpy())
@@ -77,8 +69,10 @@ class ModelEvaluator:
 
         results = {
             'metrics': metrics,
+            'classes': list(self.class_names),
+            'temperature': getattr(self.model, 'temperature', 1.0),
             'per_class': per_class,
-            'confusion_matrix': confusion.tolist()
+            'confusion_matrix': confusion.tolist(),
         }
 
         if return_predictions:
@@ -89,9 +83,7 @@ class ModelEvaluator:
         return results
 
     def evaluate_healthcare(
-        self,
-        data_loader: DataLoader,
-        disease_class: str = 'melanoma'
+        self, data_loader: DataLoader, disease_class: str = 'melanoma'
     ) -> Dict[str, Any]:
         """Evaluate with healthcare-specific metrics.
 
@@ -118,13 +110,12 @@ class ModelEvaluator:
         return results
 
     def cross_validate(
-        self,
-        dataset,
-        n_folds: int = 5,
-        batch_size: int = 32,
-        **kwargs
+        self, dataset, n_folds: int = 5, batch_size: int = 32, **kwargs
     ) -> Dict[str, Any]:
-        """Perform k-fold cross-validation.
+        """Summarize a fixed model on folds of an independent dataset.
+
+        No training takes place here. For cross-validation of a training
+        procedure, train a new model on each group-disjoint training fold.
 
         Args:
             dataset: Full dataset
@@ -142,16 +133,17 @@ class ModelEvaluator:
 
         indices = list(range(len(dataset)))
 
-        for fold, (train_idx, val_idx) in enumerate(kfold(indices)):
+        for fold, (train_idx, val_idx) in enumerate(kfold.split(indices)):
             print(f"\nFold {fold + 1}/{n_folds}")
 
             from torch.utils.data import Subset
+
             val_subset = Subset(dataset, val_idx)
             val_loader = DataLoader(
                 val_subset,
                 batch_size=batch_size,
                 shuffle=False,
-                num_workers=kwargs.get('num_workers', 4)
+                num_workers=kwargs.get('num_workers', 4),
             )
 
             fold_result = self.evaluate(val_loader)
@@ -162,33 +154,31 @@ class ModelEvaluator:
         return {
             'fold_results': fold_results,
             'cv_mean': cv_metrics['mean'],
-            'cv_std': cv_metrics['std']
+            'cv_std': cv_metrics['std'],
         }
 
     def _aggregate_cv_results(self, fold_results: List[Dict]) -> Dict:
         """Aggregate cross-validation results."""
-        metrics_names = fold_results[0]['metrics'].keys()
+        metrics_names = set.intersection(*(set(fold['metrics']) for fold in fold_results))
 
         aggregated = {}
 
         for metric_name in metrics_names:
             values = [fold['metrics'][metric_name] for fold in fold_results]
+            if any(value is None for value in values):
+                continue
             aggregated[metric_name] = {
                 'mean': np.mean(values),
                 'std': np.std(values),
-                'values': values
+                'values': values,
             }
 
         return {
-            'mean': aggregated,
-            'std': {k: v['std'] for k, v in aggregated.items()}
+            'mean': {k: v['mean'] for k, v in aggregated.items()},
+            'std': {k: v['std'] for k, v in aggregated.items()},
         }
 
-    def get_top_errors(
-        self,
-        data_loader: DataLoader,
-        n_errors: int = 20
-    ) -> List[Dict[str, Any]]:
+    def get_top_errors(self, data_loader: DataLoader, n_errors: int = 20) -> List[Dict[str, Any]]:
         """Get samples with highest prediction errors.
 
         Args:
@@ -207,7 +197,7 @@ class ModelEvaluator:
                 inputs = inputs.to(self.device)
 
                 outputs = self.model(inputs)
-                probs = torch.softmax(outputs, dim=1)
+                probs = torch.softmax(outputs / getattr(self.model, "temperature", 1.0), dim=1)
                 confidences, preds = torch.max(probs, 1)
 
                 for i in range(len(labels)):
@@ -216,13 +206,15 @@ class ModelEvaluator:
                     confidence = confidences[i].item()
 
                     if pred_label != true_label:
-                        errors.append({
-                            'index': idx * data_loader.batch_size + i,
-                            'true_label': self.class_names[true_label],
-                            'predicted_label': self.class_names[pred_label],
-                            'confidence': confidence,
-                            'probabilities': probs[i].cpu().numpy().tolist()
-                        })
+                        errors.append(
+                            {
+                                'index': idx * data_loader.batch_size + i,
+                                'true_label': self.class_names[true_label],
+                                'predicted_label': self.class_names[pred_label],
+                                'confidence': confidence,
+                                'probabilities': probs[i].cpu().numpy().tolist(),
+                            }
+                        )
 
         errors.sort(key=lambda x: x['confidence'], reverse=True)
         return errors[:n_errors]
@@ -233,7 +225,7 @@ class ModelEvaluator:
         output_path.parent.mkdir(parents=True, exist_ok=True)
 
         with open(output_path, 'w') as f:
-            json.dump(results, f, indent=2, default=str)
+            json.dump(results, f, indent=2, allow_nan=False)
 
         print(f"Results saved to {output_path}")
 
@@ -250,7 +242,9 @@ class ModelEvaluator:
         print(f"  Precision (macro): {metrics['precision_macro']:.4f}")
         print(f"  Recall (macro):    {metrics['recall_macro']:.4f}")
         print(f"  F1 Score (macro):  {metrics['f1_macro']:.4f}")
-        print(f"  Cohen's Kappa:    {metrics['cohen_kappa']:.4f}")
+        if metrics['cohen_kappa'] is not None:
+            print(f"  Cohen's Kappa:    {metrics['cohen_kappa']:.4f}")
+        print(f"  ECE (15 bins):    {metrics['ece']:.4f}")
 
         if 'auc_macro' in metrics:
             print(f"  AUC-ROC (macro):  {metrics['auc_macro']:.4f}")
@@ -261,13 +255,16 @@ class ModelEvaluator:
         print("-" * 60)
 
         for class_name, class_metrics in results['per_class'].items():
-            print(f"{class_name:<25} {class_metrics['precision']:>10.4f} "
-                  f"{class_metrics['recall']:>10.4f} {class_metrics['f1']:>10.4f}")
+            print(
+                f"{class_name:<25} {class_metrics['precision']:>10.4f} "
+                f"{class_metrics['recall']:>10.4f} {class_metrics['f1']:>10.4f}"
+            )
 
         print("=" * 60)
         if 'labels' in results and 'predictions' in results:
             print("\nClassification Report:")
-            print(self.metrics_calc.get_classification_report(
-                np.array(results.get('labels', [])),
-                np.array(results.get('predictions', []))
-            ))
+            print(
+                self.metrics_calc.get_classification_report(
+                    np.array(results.get('labels', [])), np.array(results.get('predictions', []))
+                )
+            )

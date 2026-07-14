@@ -1,305 +1,189 @@
-"""FastAPI Inference Service for Skin Disease Detection"""
+"""Local research UI and multipart inference service."""
 
-import os
 import io
-from pathlib import Path
-from typing import Optional, List
+import logging
+import os
 from contextlib import asynccontextmanager
+from pathlib import Path
 
-from fastapi import FastAPI, File, UploadFile, HTTPException, Depends
-from fastapi.responses import JSONResponse
-from PIL import Image
+import torch
+from fastapi import APIRouter, Depends, FastAPI, File, HTTPException, Query, Request, UploadFile
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from PIL import Image, ImageOps
 
+from .. import __version__
 from .predictor import SkinDiseasePredictor
 
-
-MODEL_PATH = os.environ.get('MODEL_PATH', 'models/checkpoints/best_model.pth')
-DEVICE = os.environ.get('DEVICE', 'auto')
-
-predictor: Optional[SkinDiseasePredictor] = None
-
-
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    """Application lifespan handler."""
-    global predictor
-
-    if Path(MODEL_PATH).exists():
-        try:
-            predictor = SkinDiseasePredictor(
-                model_path=MODEL_PATH,
-                device=DEVICE
-            )
-            print(f"Model loaded successfully on {DEVICE}")
-        except Exception as e:
-            print(f"Failed to load model: {e}")
-            predictor = None
-    else:
-        print(f"Model file not found: {MODEL_PATH}")
-        predictor = None
-
-    yield
-
-    predictor = None
+WEB = Path(__file__).with_name("web")
+MAX_BYTES = 10 * 1024 * 1024
+MAX_PIXELS = 16_000_000
+SAMPLE_IDS = ("0024339", "0024337", "0024367", "0024345", "0024375", "0025594", "0024562")
+logger = logging.getLogger(__name__)
 
 
-app = FastAPI(
-    title="Skin Disease Detection API",
-    description="Deep Learning API for skin disease classification from dermatoscopic images",
-    version="1.0.0",
-    lifespan=lifespan
-)
+def create_app(model_path=None, device=None, sample_dir=None, config=None):
+    path = Path(model_path or os.getenv("MODEL_PATH", "models/checkpoints/best_model.pth"))
+    device = device or os.getenv("DEVICE", "auto")
+    if sample_dir is None:
+        sample_dir = os.getenv("SAMPLE_DIR")
 
+    @asynccontextmanager
+    async def lifespan(app):
+        app.state.predictor = None
+        if path.is_file():
+            try:
+                app.state.predictor = SkinDiseasePredictor(path, device=device, config=config)
+            except Exception:
+                logger.exception("Unable to load checkpoint")
+        else:
+            logger.warning("Checkpoint not found at %s", path)
+        app.state.samples = {}
+        if sample_dir:
+            root = Path(sample_dir).resolve()
+            # Serve only the seven known public dataset examples, never a directory tree.
+            for identifier in SAMPLE_IDS:
+                for sample in root.glob(f"*/ISIC_{identifier}.jpg"):
+                    if sample.is_file() and sample.resolve().is_relative_to(root):
+                        app.state.samples[sample.name] = sample
+                        break
+        yield
+        app.state.predictor = None
 
-def get_predictor() -> SkinDiseasePredictor:
-    """Dependency to get predictor instance."""
-    if predictor is None:
-        raise HTTPException(
-            status_code=503,
-            detail="Model not loaded. Please set MODEL_PATH environment variable."
+    service = FastAPI(title="Skin Disease Detection API", version=__version__, lifespan=lifespan)
+    service.mount("/assets", StaticFiles(directory=WEB), name="assets")
+    service.include_router(router)
+
+    @service.exception_handler(Exception)
+    async def server_error(request, exc):
+        logger.error("Inference error", exc_info=exc)
+        return JSONResponse(
+            status_code=500, content={"detail": "Inference failed. Check the server log."}
         )
+
+    return service
+
+
+router = APIRouter()
+
+
+def get_predictor(request: Request) -> SkinDiseasePredictor:
+    predictor = request.app.state.predictor
+    if predictor is None:
+        raise HTTPException(503, "Model unavailable. Set MODEL_PATH and restart the service.")
     return predictor
 
 
-@app.get('/')
-def root():
-    """Root endpoint."""
+def read_image(file: UploadFile):
+    """Bound both compressed size and decompressed pixels before conversion."""
+    if file.size is not None and file.size > MAX_BYTES:
+        raise HTTPException(413, "Each image must be 10 MiB or smaller.")
+    contents = file.file.read(MAX_BYTES + 1)
+    if len(contents) > MAX_BYTES:
+        raise HTTPException(413, "Each image must be 10 MiB or smaller.")
+    try:
+        with Image.open(io.BytesIO(contents), formats=["JPEG", "PNG", "WEBP"]) as source:
+            if source.width * source.height > MAX_PIXELS:
+                raise HTTPException(413, "Image exceeds 16 megapixels.")
+            if getattr(source, "is_animated", False):
+                raise HTTPException(415, "Upload a single still image.")
+            return ImageOps.exif_transpose(source).convert("RGB")
+    except Image.DecompressionBombError:
+        raise HTTPException(413, "Image exceeds 16 megapixels.") from None
+    except (ValueError, OSError, SyntaxError):
+        raise HTTPException(415, "Choose a readable JPEG, PNG or WebP image.") from None
+
+
+@router.get("/", include_in_schema=False)
+def root(request: Request):
+    if "text/html" in request.headers.get("accept", ""):
+        return FileResponse(WEB / "index.html")
     return {
-        'message': 'Skin Disease Detection API',
-        'version': '1.0.0',
-        'endpoints': [
-            '/health',
-            '/predict',
-            '/predict_batch',
-            '/classes',
-            '/model_info'
-        ]
+        "message": request.app.title,
+        "version": request.app.version,
+        "endpoints": ["/health", "/predict", "/predict_batch", "/top_k", "/classes", "/model_info"],
     }
 
 
-@app.get('/health')
-def health_check():
-    """Health check endpoint."""
+@router.get("/health")
+def health(request: Request):
+    predictor = request.app.state.predictor
     return {
-        'status': 'healthy' if predictor is not None else 'unhealthy',
-        'model_loaded': predictor is not None,
-        'device': predictor.device if predictor is not None else DEVICE,
-        'model_path': MODEL_PATH
+        "status": "healthy" if predictor else "unhealthy",
+        "model_loaded": predictor is not None,
+        "device": predictor.device if predictor else None,
+        "samples": list(request.app.state.samples),
+        "sample_labels": {
+            name: path.parent.name
+            for name, path in request.app.state.samples.items()
+            if predictor and path.parent.name in predictor.class_names
+        },
     }
 
 
-@app.get('/classes')
-def get_classes(predictor: SkinDiseasePredictor = Depends(get_predictor)):
-    """Get list of supported classes."""
-    return {
-        'classes': predictor.class_names,
-        'num_classes': predictor.num_classes
-    }
+@router.get("/samples/{filename}", include_in_schema=False)
+def sample_image(filename: str, request: Request):
+    sample = request.app.state.samples.get(filename)
+    if sample is None:
+        raise HTTPException(404, "Sample not found.")
+    return FileResponse(sample, media_type="image/jpeg")
 
 
-@app.get('/model_info')
-def get_model_info(predictor: SkinDiseasePredictor = Depends(get_predictor)):
-    """Get model information."""
+@router.get("/classes")
+def get_classes(predictor=Depends(get_predictor)):
+    return {"classes": predictor.class_names, "num_classes": predictor.num_classes}
+
+
+@router.get("/model_info")
+def get_model_info(predictor=Depends(get_predictor)):
     return predictor.get_model_info()
 
 
-@app.post('/predict')
-async def predict(
+@router.post("/predict")
+def predict(
     file: UploadFile = File(...),
-    threshold: Optional[float] = 0.5,
-    predictor: SkinDiseasePredictor = Depends(get_predictor)
+    threshold: float = Query(0.5, ge=0, le=1),
+    explain: bool = False,
+    predictor=Depends(get_predictor),
 ):
-    """Predict skin disease from uploaded image.
-
-    Args:
-        file: Image file (multipart/form-data)
-        threshold: Confidence threshold
-        predictor: Predictor instance
-
-    Returns:
-        Prediction results
-    """
-    if file.content_type and not file.content_type.startswith('image/'):
-        raise HTTPException(
-            status_code=400,
-            detail="File must be an image"
-        )
-
-    try:
-        contents = await file.read()
-        image = Image.open(io.BytesIO(contents)).convert('RGB')
-
-        if threshold is not None:
-            predictor.set_threshold(threshold)
-
-        result = predictor.predict_from_pil(image)
-
-        return {
-            'filename': file.filename,
-            'result': result
-        }
-
-    except Exception as e:
-        raise HTTPException(
-            status_code=500,
-            detail=f"Prediction failed: {str(e)}"
-        )
+    image = read_image(file)
+    result = predictor.predict_from_pil(image, threshold=threshold, explain=explain)
+    return {"filename": file.filename, "result": result}
 
 
-@app.post('/predict_batch')
-async def predict_batch(
-    files: List[UploadFile] = File(...),
-    threshold: Optional[float] = 0.5,
-    predictor: SkinDiseasePredictor = Depends(get_predictor)
+@router.post("/predict_batch")
+def predict_batch(
+    files: list[UploadFile] = File(...),
+    threshold: float = Query(0.5, ge=0, le=1),
+    predictor=Depends(get_predictor),
 ):
-    """Predict on multiple images.
-
-    Args:
-        files: List of image files
-        threshold: Confidence threshold
-        predictor: Predictor instance
-
-    Returns:
-        Batch prediction results
-    """
     if len(files) > 50:
-        raise HTTPException(
-            status_code=400,
-            detail="Maximum 50 images per batch"
-        )
-
-    if threshold is not None:
-        predictor.set_threshold(threshold)
-
-    results = []
-
-    for file in files:
-        try:
-            contents = await file.read()
-            image = Image.open(io.BytesIO(contents)).convert('RGB')
-
-            result = predictor.predict_from_pil(image)
-            results.append({
-                'filename': file.filename,
-                'result': result
-            })
-
-        except Exception as e:
-            results.append({
-                'filename': file.filename,
-                'error': str(e)
-            })
-
-    return {
-        'total_images': len(files),
-        'results': results
-    }
+        raise HTTPException(400, "Maximum 50 images per batch.")
+    results = [{"filename": file.filename} for file in files]
+    for start in range(0, len(files), 16):
+        valid, tensors = [], []
+        for i, file in enumerate(files[start : start + 16], start):
+            try:
+                tensors.append(predictor.preprocess(read_image(file)))
+                valid.append(i)
+            except HTTPException as exc:
+                results[i]["error"] = exc.detail
+        if valid:
+            scores = predictor.predict_tensors(torch.stack(tensors), threshold=threshold)
+            for i, result in zip(valid, scores):
+                results[i]["result"] = result
+    return {"total_images": len(files), "results": results}
 
 
-@app.post('/predict_url')
-async def predict_url(
-    url: str,
-    threshold: Optional[float] = 0.5,
-    predictor: SkinDiseasePredictor = Depends(get_predictor)
-):
-    """Predict from image URL.
-
-    Args:
-        url: Image URL
-        threshold: Confidence threshold
-        predictor: Predictor instance
-
-    Returns:
-        Prediction results
-    """
-    import requests
-
-    try:
-        response = requests.get(url, timeout=10)
-        response.raise_for_status()
-
-        image = Image.open(io.BytesIO(response.content)).convert('RGB')
-
-        if threshold is not None:
-            predictor.set_threshold(threshold)
-
-        result = predictor.predict_from_pil(image)
-
-        return {
-            'url': url,
-            'result': result
-        }
-
-    except Exception as e:
-        raise HTTPException(
-            status_code=500,
-            detail=f"Failed to fetch or predict image: {str(e)}"
-        )
+@router.post("/top_k")
+def top_k(file: UploadFile = File(...), k: int = Query(3, ge=1), predictor=Depends(get_predictor)):
+    scores = predictor.get_top_k_predictions_from_pil(read_image(file), k)
+    return {"filename": file.filename, "top_k": scores}
 
 
-@app.post('/top_k')
-async def get_top_k(
-    file: UploadFile = File(...),
-    k: int = 3,
-    predictor: SkinDiseasePredictor = Depends(get_predictor)
-):
-    """Get top-k predictions for an image.
-
-    Args:
-        file: Image file
-        k: Number of top predictions
-        predictor: Predictor instance
-
-    Returns:
-        Top-k predictions
-    """
-    if k < 1:
-        raise HTTPException(
-            status_code=400,
-            detail="k must be at least 1"
-        )
-
-    if k > predictor.num_classes:
-        k = predictor.num_classes
-
-    if file.content_type and not file.content_type.startswith('image/'):
-        raise HTTPException(
-            status_code=400,
-            detail="File must be an image"
-        )
-
-    try:
-        contents = await file.read()
-        image = Image.open(io.BytesIO(contents)).convert('RGB')
-
-        predictions = predictor.get_top_k_predictions_from_pil(image, k=k)
-
-        return {
-            'filename': file.filename,
-            'top_k': predictions
-        }
-
-    except Exception as e:
-        raise HTTPException(
-            status_code=500,
-            detail=f"Prediction failed: {str(e)}"
-        )
+@router.post("/predict_url", deprecated=True)
+def predict_url():
+    raise HTTPException(410, "URL fetching is disabled. Upload the image to /predict.")
 
 
-@app.exception_handler(Exception)
-async def global_exception_handler(request, exc):
-    """Global exception handler."""
-    return JSONResponse(
-        status_code=500,
-        content={'detail': str(exc)}
-    )
-
-
-if __name__ == '__main__':
-    import uvicorn
-    uvicorn.run(
-        app,
-        host='0.0.0.0',
-        port=8000,
-        log_level='info'
-    )
+app = create_app()

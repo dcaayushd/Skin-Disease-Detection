@@ -1,9 +1,8 @@
 """Main Trainer Class for Skin Disease Detection"""
 
-import os
-import time
+import math
 from pathlib import Path
-from typing import Optional, Dict, Any, List, Callable
+from typing import Optional, Dict, Any, List
 import json
 
 import torch
@@ -13,7 +12,8 @@ from torch.optim.lr_scheduler import ReduceLROnPlateau
 from torch.utils.data import DataLoader
 from tqdm import tqdm
 
-from ..models.base import BaseModel, ModelCheckpoint
+from ..models.base import ModelCheckpoint
+from .callbacks import EarlyStopping as EarlyStopping
 
 try:
     from torch.utils.tensorboard import SummaryWriter
@@ -36,7 +36,7 @@ class Trainer:
         callbacks: Optional[List] = None,
         log_dir: str = 'logs',
         checkpoint_dir: str = 'checkpoints',
-        use_tensorboard: bool = True
+        use_tensorboard: bool = True,
     ):
         """Initialize trainer.
 
@@ -59,9 +59,13 @@ class Trainer:
         self.device = device
 
         if len(train_loader) == 0:
-            raise ValueError("Training loader is empty. Check dataset size, splits, and batch size.")
+            raise ValueError(
+                "Training loader is empty. Check dataset size, splits, and batch size."
+            )
         if len(val_loader) == 0:
-            raise ValueError("Validation loader is empty. Check dataset size, splits, and batch size.")
+            raise ValueError(
+                "Validation loader is empty. Check dataset size, splits, and batch size."
+            )
 
         self.criterion = criterion or nn.CrossEntropyLoss()
         self.optimizer = optimizer or optim.Adam(model.parameters(), lr=0.001)
@@ -83,11 +87,15 @@ class Trainer:
                 print("TensorBoard is not installed; continuing without TensorBoard logging.")
 
         self.history = {
-            'train_loss': [], 'train_acc': [],
-            'val_loss': [], 'val_acc': [],
-            'learning_rate': []
+            'train_loss': [],
+            'train_acc': [],
+            'val_loss': [],
+            'val_acc': [],
+            'learning_rate': [],
+            'val_f1_macro': [],
         }
 
+        self.best_f1 = -1.0
         self.best_val_acc = 0.0
         self.best_val_loss = float('inf')
         self.current_epoch = 0
@@ -95,10 +103,7 @@ class Trainer:
         self.total_epochs = 0
 
     def train(
-        self,
-        epochs: int,
-        start_epoch: int = 0,
-        gradient_clip: Optional[float] = None
+        self, epochs: int, start_epoch: int = 0, gradient_clip: Optional[float] = None
     ) -> Dict[str, List]:
         """Run full training loop.
 
@@ -121,6 +126,9 @@ class Trainer:
             train_loss, train_acc = self.train_epoch(gradient_clip)
             val_loss, val_acc = self.validate()
 
+            if not math.isfinite(val_loss):
+                raise FloatingPointError("Non-finite validation loss")
+            self.history['val_f1_macro'].append(self.val_f1_macro)
             lr = self.optimizer.param_groups[0]['lr']
             self.history['train_loss'].append(train_loss)
             self.history['train_acc'].append(train_acc)
@@ -130,20 +138,24 @@ class Trainer:
 
             if isinstance(self.scheduler, ReduceLROnPlateau):
                 self.scheduler.step(val_loss)
-            elif self.scheduler is not None:
+            elif self.scheduler is not None and not self._step_per_batch:
                 self.scheduler.step()
 
             self._log_epoch(epoch, train_loss, train_acc, val_loss, val_acc, lr)
             self._save_checkpoint(epoch, val_loss, val_acc)
 
             for callback in self.callbacks:
-                callback.on_epoch_end(epoch, {
-                    'train_loss': train_loss,
-                    'train_acc': train_acc,
-                    'val_loss': val_loss,
-                    'val_acc': val_acc,
-                    'lr': lr
-                })
+                callback.on_epoch_end(
+                    epoch,
+                    {
+                        'train_loss': train_loss,
+                        'train_acc': train_acc,
+                        'val_loss': val_loss,
+                        'val_acc': val_acc,
+                        'val_f1_macro': self.val_f1_macro,
+                        'lr': lr,
+                    },
+                )
 
             if self._check_early_stop():
                 print(f"Early stopping at epoch {epoch}")
@@ -156,6 +168,12 @@ class Trainer:
 
         return self.history
 
+    @property
+    def _step_per_batch(self):
+        return isinstance(
+            self.scheduler, (optim.lr_scheduler.CyclicLR, optim.lr_scheduler.OneCycleLR)
+        )
+
     def train_epoch(self, gradient_clip: Optional[float] = None) -> tuple:
         """Train for one epoch."""
         self.model.train()
@@ -163,7 +181,8 @@ class Trainer:
         correct = 0
         total = 0
 
-        pbar = tqdm(self.train_loader, desc=f'Epoch {self.current_epoch}')
+        mass = 0.0
+        pbar = tqdm(self.train_loader, mininterval=2, desc=f'Epoch {self.current_epoch}')
         for batch_idx, (inputs, targets) in enumerate(pbar):
             inputs, targets = inputs.to(self.device), targets.to(self.device)
 
@@ -171,60 +190,58 @@ class Trainer:
             outputs = self.model(inputs)
             loss = self.criterion(outputs, targets)
 
+            if not torch.isfinite(loss):
+                raise FloatingPointError("Non-finite training loss")
             loss.backward()
 
             if gradient_clip:
-                torch.nn.utils.clip_grad_norm_(
-                    self.model.parameters(), gradient_clip
-                )
+                torch.nn.utils.clip_grad_norm_(self.model.parameters(), gradient_clip)
 
             self.optimizer.step()
 
-            running_loss += loss.item()
+            if self._step_per_batch:
+                self.scheduler.step()
+            # Weighted CE divides by the sum of target weights in this batch.
+            weights = getattr(self.criterion, 'weight', None)
+            size = weights[targets].sum().item() if weights is not None else targets.size(0)
+            running_loss += loss.item() * size
+            mass += size
             _, predicted = outputs.max(1)
             total += targets.size(0)
             correct += predicted.eq(targets).sum().item()
 
             self.global_step += 1
 
-            pbar.set_postfix({
-                'loss': running_loss / (batch_idx + 1),
-                'acc': 100. * correct / total
-            })
+            pbar.set_postfix(
+                {'loss': running_loss / mass, 'acc': 100.0 * correct / total}, refresh=False
+            )
 
             if self.writer and batch_idx % 10 == 0:
-                self.writer.add_scalar(
-                    'Train/StepLoss', loss.item(), self.global_step
-                )
+                self.writer.add_scalar('Train/StepLoss', loss.item(), self.global_step)
 
-        epoch_loss = running_loss / len(self.train_loader)
-        epoch_acc = 100. * correct / total
+        epoch_loss = running_loss / mass
+        epoch_acc = 100.0 * correct / total
 
         return epoch_loss, epoch_acc
 
+    @torch.inference_mode()
     def validate(self) -> tuple:
-        """Validate the model."""
+        """Report unweighted validation NLL and macro F1 over the whole fold."""
         self.model.eval()
-        running_loss = 0.0
-        correct = 0
-        total = 0
-
-        with torch.no_grad():
-            for inputs, targets in self.val_loader:
-                inputs, targets = inputs.to(self.device), targets.to(self.device)
-
-                outputs = self.model(inputs)
-                loss = self.criterion(outputs, targets)
-
-                running_loss += loss.item()
-                _, predicted = outputs.max(1)
-                total += targets.size(0)
-                correct += predicted.eq(targets).sum().item()
-
-        val_loss = running_loss / len(self.val_loader)
-        val_acc = 100. * correct / total
-
-        return val_loss, val_acc
+        nll = 0.0
+        counts = None
+        for images, targets in self.val_loader:
+            outputs = self.model(images.to(self.device))
+            targets = targets.to(self.device)
+            nll += nn.functional.cross_entropy(outputs, targets, reduction='sum').item()
+            n = outputs.size(1)
+            indices = (targets * n + outputs.argmax(1)).cpu()
+            batch = torch.bincount(indices, minlength=n * n).reshape(n, n)
+            counts = batch if counts is None else counts + batch
+        support = counts.sum(0) + counts.sum(1)
+        self.val_f1_macro = (2 * counts.diag() / support.clamp_min(1)).mean().item()
+        total = counts.sum().item()
+        return nll / total, 100.0 * counts.diag().sum().item() / total
 
     def predict(self, data_loader: DataLoader) -> Dict[str, Any]:
         """Make predictions on a data loader."""
@@ -244,11 +261,7 @@ class Trainer:
                 all_probs.extend(probs.cpu().numpy())
                 all_labels.extend(labels.numpy())
 
-        return {
-            'predictions': all_preds,
-            'probabilities': all_probs,
-            'labels': all_labels
-        }
+        return {'predictions': all_preds, 'probabilities': all_probs, 'labels': all_labels}
 
     def _log_epoch(
         self,
@@ -257,12 +270,13 @@ class Trainer:
         train_acc: float,
         val_loss: float,
         val_acc: float,
-        lr: float
+        lr: float,
     ):
         """Log epoch results."""
-        print(f"\nEpoch {epoch+1}/{self.total_epochs or epoch+1}")
+        print(f"\nEpoch {epoch + 1}/{self.total_epochs or epoch + 1}")
         print(f"Train Loss: {train_loss:.4f} | Train Acc: {train_acc:.2f}%")
         print(f"Val Loss: {val_loss:.4f} | Val Acc: {val_acc:.2f}%")
+        print(f"Validation macro F1: {self.val_f1_macro:.4f}")
         print(f"Learning Rate: {lr:.6f}")
         print("-" * 50)
 
@@ -271,48 +285,44 @@ class Trainer:
             self.writer.add_scalar('Loss/Val', val_loss, epoch)
             self.writer.add_scalar('Accuracy/Train', train_acc, epoch)
             self.writer.add_scalar('Accuracy/Val', val_acc, epoch)
+            self.writer.add_scalar('F1/ValMacro', self.val_f1_macro, epoch)
             self.writer.add_scalar('Learning_Rate', lr, epoch)
 
     def _save_checkpoint(self, epoch: int, val_loss: float, val_acc: float):
         """Save model checkpoint."""
-        is_best = val_acc > self.best_val_acc
-
+        is_best = self.val_f1_macro > self.best_f1
         if is_best:
-            self.best_val_acc = val_acc
-            self.best_val_loss = val_loss
+            self.best_f1 = self.val_f1_macro
+            self.best_val_acc, self.best_val_loss = val_acc, val_loss
 
-        checkpoint_path = self.checkpoint_dir / f'checkpoint_epoch_{epoch}.pth'
-        best_path = self.checkpoint_dir / 'best_model.pth'
-
-        ModelCheckpoint.save(
-            self.model,
-            self.optimizer,
-            epoch,
-            val_loss,
-            val_acc,
-            str(checkpoint_path),
-            history=self.history,
-            architecture=getattr(self.model, 'architecture', self.model.__class__.__name__),
-            num_classes=getattr(self.model, 'num_classes', None),
-            class_names=getattr(self.model, 'class_names', None),
-            image_size=getattr(self.model, 'image_size', None),
-        )
-
-        if is_best:
+        metadata = {
+            key: getattr(self.model, key, None)
+            for key in (
+                'architecture',
+                'num_classes',
+                'class_names',
+                'image_size',
+                'mean',
+                'std',
+                'seed',
+            )
+        }
+        for filename in ['last.pth', 'best_model.pth'] if is_best else ['last.pth']:
             ModelCheckpoint.save(
                 self.model,
                 self.optimizer,
                 epoch,
                 val_loss,
                 val_acc,
-                str(best_path),
+                str(self.checkpoint_dir / filename),
                 history=self.history,
-                architecture=getattr(self.model, 'architecture', self.model.__class__.__name__),
-                num_classes=getattr(self.model, 'num_classes', None),
-                class_names=getattr(self.model, 'class_names', None),
-                image_size=getattr(self.model, 'image_size', None),
+                val_f1_macro=self.val_f1_macro,
+                best_f1=self.best_f1,
+                best_val_acc=self.best_val_acc,
+                best_val_loss=self.best_val_loss,
+                scheduler_state_dict=self.scheduler.state_dict() if self.scheduler else None,
+                **metadata,
             )
-
         self._save_history()
 
     def _save_history(self):
@@ -331,42 +341,20 @@ class Trainer:
     def load_checkpoint(self, checkpoint_path: str, load_optimizer: bool = True):
         """Load model from checkpoint."""
         checkpoint = ModelCheckpoint.load(
-            self.model,
-            self.optimizer if load_optimizer else None,
-            checkpoint_path,
-            self.device
+            self.model, self.optimizer if load_optimizer else None, checkpoint_path, self.device
         )
 
         self.current_epoch = checkpoint.get('epoch', 0) + 1
-        self.best_val_acc = checkpoint.get('accuracy', 0.0)
+        self.best_val_acc = checkpoint.get('best_val_acc', checkpoint.get('accuracy', 0.0))
+        self.best_val_loss = checkpoint.get('best_val_loss', float('inf'))
+        self.best_f1 = checkpoint.get('best_f1', -1.0)
+        if self.scheduler and checkpoint.get('scheduler_state_dict'):
+            self.scheduler.load_state_dict(checkpoint['scheduler_state_dict'])
         self.history = checkpoint.get('history', self.history)
 
-        print(f"Loaded checkpoint from epoch {self.current_epoch-1}")
+        self.history.setdefault("val_f1_macro", [])
+        print(f"Loaded checkpoint from epoch {self.current_epoch - 1}")
 
     def get_learning_rate(self) -> float:
         """Get current learning rate."""
         return self.optimizer.param_groups[0]['lr']
-
-
-class EarlyStopping:
-    """Early stopping callback."""
-
-    def __init__(self, patience: int = 10, min_delta: float = 0.001):
-        self.patience = patience
-        self.min_delta = min_delta
-        self.counter = 0
-        self.best_loss = None
-        self.should_stop = False
-
-    def __call__(self, val_loss: float):
-        if self.best_loss is None:
-            self.best_loss = val_loss
-        elif val_loss > self.best_loss - self.min_delta:
-            self.counter += 1
-            if self.counter >= self.patience:
-                self.should_stop = True
-        else:
-            self.best_loss = val_loss
-            self.counter = 0
-
-        return self.should_stop

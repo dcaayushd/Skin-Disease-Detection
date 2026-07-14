@@ -1,6 +1,8 @@
 """Base Model Interface"""
 
 from abc import ABC, abstractmethod
+from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Optional, Dict, Any
 import torch
 import torch.nn as nn
@@ -57,8 +59,20 @@ class BaseModel(nn.Module, ABC):
             'num_classes': self.num_classes,
             'total_params': self.get_num_parameters(),
             'trainable_params': self.get_trainable_parameters(),
-            'dropout': self.dropout_rate
+            'dropout': self.dropout_rate,
         }
+
+
+def atomic_save(checkpoint: dict, path):
+    """Publish a complete checkpoint, even when inference reads concurrently."""
+    destination = Path(path)
+    with NamedTemporaryFile(dir=destination.parent, delete=False) as handle:
+        temporary = Path(handle.name)
+    try:
+        torch.save(checkpoint, temporary)
+        temporary.replace(destination)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 class ModelCheckpoint:
@@ -72,7 +86,7 @@ class ModelCheckpoint:
         loss: float,
         accuracy: float,
         path: str,
-        **kwargs
+        **kwargs,
     ):
         """Save model checkpoint."""
         checkpoint = {
@@ -81,19 +95,16 @@ class ModelCheckpoint:
             'epoch': epoch,
             'loss': loss,
             'accuracy': accuracy,
-            **kwargs
+            **kwargs,
         }
-        torch.save(checkpoint, path)
+        atomic_save(checkpoint, path)
 
     @staticmethod
     def load(
-        model: nn.Module,
-        optimizer: Optional[torch.optim.Optimizer],
-        path: str,
-        device: str = 'cpu'
+        model: nn.Module, optimizer: Optional[torch.optim.Optimizer], path: str, device: str = 'cpu'
     ) -> Dict[str, Any]:
         """Load model checkpoint."""
-        checkpoint = torch.load(path, map_location=device)
+        checkpoint = torch.load(path, map_location=device, weights_only=True)
         model.load_state_dict(checkpoint['model_state_dict'])
 
         if optimizer is not None and 'optimizer_state_dict' in checkpoint:

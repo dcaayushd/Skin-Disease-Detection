@@ -4,8 +4,10 @@ from pathlib import Path
 from typing import Optional, Callable, Tuple, List, Sequence, Any
 
 from torch.utils.data import Dataset
-from PIL import Image
+from PIL import Image, ImageOps
 import pandas as pd
+
+from .. import labels
 
 
 class SkinDiseaseDataset(Dataset):
@@ -20,17 +22,9 @@ class SkinDiseaseDataset(Dataset):
         image_path, label
     """
 
-    DEFAULT_CLASS_NAMES = [
-        'melanoma',
-        'melanocytic_nevus',
-        'basal_cell_carcinoma',
-        'actinic_keratosis',
-        'benign_keratosis',
-        'dermatofibroma',
-        'vascular_lesion'
-    ]
+    DEFAULT_CLASS_NAMES = labels.CLASS_NAMES
     CLASS_NAMES = DEFAULT_CLASS_NAMES
-    IMAGE_EXTENSIONS = {'.jpg', '.jpeg', '.png', '.bmp', '.tif', '.tiff', '.webp'}
+    IMAGE_EXTENSIONS = labels.IMAGE_EXTENSIONS
 
     def __init__(
         self,
@@ -115,7 +109,7 @@ class SkinDiseaseDataset(Dataset):
             if not class_dir.exists():
                 continue
             class_idx = self.class_to_idx[class_name]
-            for img_path in class_dir.rglob('*'):
+            for img_path in sorted(class_dir.rglob('*')):
                 if self._is_image(img_path):
                     samples.append((img_path, class_idx))
         return samples
@@ -171,7 +165,8 @@ class SkinDiseaseDataset(Dataset):
         img_path, label = self.samples[idx]
 
         try:
-            image = Image.open(img_path).convert('RGB')
+            with Image.open(img_path) as source:
+                image = ImageOps.exif_transpose(source).convert('RGB')
         except Exception as e:
             raise RuntimeError(f"Failed to load image {img_path}: {e}")
 
@@ -203,15 +198,7 @@ class HAM10000Dataset(SkinDiseaseDataset):
 
     METADATA_URL = "https://www.kaggle.com/datasets/kmader/skin-cancer-mnist-ham10000"
 
-    LESION_TYPES = {
-        'akiec': 'actinic_keratosis',
-        'bcc': 'basal_cell_carcinoma',
-        'bkl': 'benign_keratosis',
-        'df': 'dermatofibroma',
-        'mel': 'melanoma',
-        'nv': 'melanocytic_nevus',
-        'vasc': 'vascular_lesion'
-    }
+    LESION_TYPES = labels.HAM10000_LABEL_MAP
 
     def __init__(self, root: str, transform: Optional[Callable] = None, **kwargs):
         """Initialize HAM10000 dataset."""

@@ -11,32 +11,24 @@ from sklearn.metrics import (
     roc_auc_score,
     confusion_matrix,
     cohen_kappa_score,
-    classification_report
+    classification_report,
 )
+
+
+from .. import labels
 
 
 class MetricsCalculator:
     """Calculate comprehensive classification metrics."""
 
-    CLASS_NAMES = [
-        'melanoma',
-        'melanocytic_nevus',
-        'basal_cell_carcinoma',
-        'actinic_keratosis',
-        'benign_keratosis',
-        'dermatofibroma',
-        'vascular_lesion'
-    ]
+    CLASS_NAMES = labels.CLASS_NAMES
 
     def __init__(self, class_names: Optional[List[str]] = None):
         self.class_names = class_names or self.CLASS_NAMES
         self.num_classes = len(self.class_names)
 
     def calculate(
-        self,
-        y_true: np.ndarray,
-        y_pred: np.ndarray,
-        y_proba: Optional[np.ndarray] = None
+        self, y_true: np.ndarray, y_pred: np.ndarray, y_proba: Optional[np.ndarray] = None
     ) -> Dict[str, float]:
         """Calculate all metrics.
 
@@ -48,91 +40,65 @@ class MetricsCalculator:
         Returns:
             Dictionary of metrics
         """
-        metrics = {}
-
-        metrics['accuracy'] = accuracy_score(y_true, y_pred)
-
-        metrics['precision_macro'] = precision_score(
-            y_true, y_pred, average='macro', zero_division=0
+        if not len(y_true):
+            raise ValueError("Cannot evaluate an empty split.")
+        indices = list(range(self.num_classes))
+        metrics = {"accuracy": float(accuracy_score(y_true, y_pred))}
+        for name, func in (
+            ("precision", precision_score),
+            ("recall", recall_score),
+            ("f1", f1_score),
+        ):
+            for average in ("macro", "weighted"):
+                score = func(y_true, y_pred, labels=indices, average=average, zero_division=0)
+                metrics[f"{name}_{average}"] = float(score)
+        metrics["cohen_kappa"] = (
+            float(cohen_kappa_score(y_true, y_pred))
+            if len(np.union1d(y_true, y_pred)) > 1
+            else None
         )
-        metrics['precision_weighted'] = precision_score(
-            y_true, y_pred, average='weighted', zero_division=0
-        )
-
-        metrics['recall_macro'] = recall_score(
-            y_true, y_pred, average='macro', zero_division=0
-        )
-        metrics['recall_weighted'] = recall_score(
-            y_true, y_pred, average='weighted', zero_division=0
-        )
-
-        metrics['f1_macro'] = f1_score(
-            y_true, y_pred, average='macro', zero_division=0
-        )
-        metrics['f1_weighted'] = f1_score(
-            y_true, y_pred, average='weighted', zero_division=0
-        )
-
-        metrics['cohen_kappa'] = cohen_kappa_score(y_true, y_pred)
-
         if y_proba is not None:
-            try:
-                metrics['auc_macro'] = roc_auc_score(
-                    y_true, y_proba, average='macro', multi_class='ovr'
-                )
-                metrics['auc_weighted'] = roc_auc_score(
-                    y_true, y_proba, average='weighted', multi_class='ovr'
-                )
-            except ValueError:
-                metrics['auc_macro'] = 0.0
-                metrics['auc_weighted'] = 0.0
-
+            if y_proba.shape != (len(y_true), self.num_classes) or not np.isfinite(y_proba).all():
+                raise ValueError("Expected one finite score per class and sample.")
+            correct = y_pred == y_true
+            scores = y_proba.max(axis=1)
+            # Equal-width bins, including probability one in the final bin.
+            bins = np.minimum((scores * 15).astype(int), 14)
+            gaps = np.bincount(bins, weights=scores - correct)
+            metrics["ece"] = float(np.abs(gaps).sum() / len(scores))
+            target_probs = y_proba[np.arange(len(scores)), y_true]
+            metrics["nll"] = float(-np.log(np.clip(target_probs, 1e-15, 1)).mean())
+            targets = np.eye(self.num_classes)[y_true]
+            metrics["brier"] = float(np.square(y_proba - targets).sum(axis=1).mean())
+            # Do not report a zero AUC when a class has no positives or negatives.
+            if 1 < len(np.unique(y_true)) == self.num_classes:
+                auc = [roc_auc_score(y_true == i, y_proba[:, i]) for i in indices]
+                metrics["auc_macro"] = float(np.mean(auc))
+                metrics["auc_weighted"] = float(np.average(auc, weights=targets.sum(axis=0)))
         return metrics
 
-    def calculate_per_class(
-        self,
-        y_true: np.ndarray,
-        y_pred: np.ndarray,
-        y_proba: Optional[np.ndarray] = None
-    ) -> Dict[str, Dict[str, float]]:
-        """Calculate per-class metrics.
-
-        Returns:
-            Dictionary with per-class precision, recall, f1
-        """
+    def calculate_per_class(self, y_true, y_pred, y_proba=None):
         per_class = {}
-
-        for i, class_name in enumerate(self.class_names):
-            y_true_binary = (y_true == i).astype(int)
-            y_pred_binary = (y_pred == i).astype(int)
-
-            per_class[class_name] = {
-                'precision': precision_score(
-                    y_true_binary, y_pred_binary, zero_division=0
-                ),
-                'recall': recall_score(
-                    y_true_binary, y_pred_binary, zero_division=0
-                ),
-                'f1': f1_score(
-                    y_true_binary, y_pred_binary, zero_division=0
-                )
-            }
-
+        for i, name in enumerate(self.class_names):
+            actual, predicted = y_true == i, y_pred == i
+            stats = self.calculate_healthcare_metrics(y_true, y_pred, positive_class=i)
+            stats.update(
+                support=int(actual.sum()),
+                precision=float(stats["ppv"]),
+                recall=float(stats["sensitivity"]),
+                f1=float(f1_score(actual, predicted, zero_division=0)),
+            )
             if y_proba is not None:
-                try:
-                    per_class[class_name]['auc'] = roc_auc_score(
-                        y_true_binary, y_proba[:, i]
-                    )
-                except ValueError:
-                    per_class[class_name]['auc'] = 0.0
-
+                stats["auc"] = (
+                    float(roc_auc_score(actual, y_proba[:, i]))
+                    if 0 < actual.sum() < len(actual)
+                    else None
+                )
+            per_class[name] = stats
         return per_class
 
     def calculate_healthcare_metrics(
-        self,
-        y_true: np.ndarray,
-        y_pred: np.ndarray,
-        positive_class: int = 0
+        self, y_true: np.ndarray, y_pred: np.ndarray, positive_class: int = 0
     ) -> Dict[str, float]:
         """Calculate healthcare-specific metrics (sensitivity, specificity).
 
@@ -147,10 +113,10 @@ class MetricsCalculator:
         y_true_binary = (y_true == positive_class).astype(int)
         y_pred_binary = (y_pred == positive_class).astype(int)
 
-        tn = np.sum((y_true_binary == 0) & (y_pred_binary == 0))
-        fp = np.sum((y_true_binary == 0) & (y_pred_binary == 1))
-        fn = np.sum((y_true_binary == 1) & (y_pred_binary == 0))
-        tp = np.sum((y_true_binary == 1) & (y_pred_binary == 1))
+        tn = int(np.sum((y_true_binary == 0) & (y_pred_binary == 0)))
+        fp = int(np.sum((y_true_binary == 0) & (y_pred_binary == 1)))
+        fn = int(np.sum((y_true_binary == 1) & (y_pred_binary == 0)))
+        tp = int(np.sum((y_true_binary == 1) & (y_pred_binary == 1)))
 
         metrics = {}
 
@@ -166,25 +132,19 @@ class MetricsCalculator:
 
         return metrics
 
-    def get_confusion_matrix(
-        self,
-        y_true: np.ndarray,
-        y_pred: np.ndarray
-    ) -> np.ndarray:
+    def get_confusion_matrix(self, y_true: np.ndarray, y_pred: np.ndarray) -> np.ndarray:
         """Get confusion matrix."""
-        return confusion_matrix(y_true, y_pred)
+        return confusion_matrix(y_true, y_pred, labels=range(self.num_classes))
 
-    def get_classification_report(
-        self,
-        y_true: np.ndarray,
-        y_pred: np.ndarray
-    ) -> str:
+    def get_classification_report(self, y_true: np.ndarray, y_pred: np.ndarray) -> str:
         """Get sklearn classification report."""
         return classification_report(
             y_true,
             y_pred,
+            labels=range(self.num_classes),
+            zero_division=0,
             target_names=self.class_names,
-            digits=4
+            digits=4,
         )
 
     def format_metrics(self, metrics: Dict[str, float]) -> str:
@@ -197,7 +157,7 @@ class MetricsCalculator:
             f"Precision (macro): {metrics['precision_macro']:.4f}",
             f"Recall (macro):    {metrics['recall_macro']:.4f}",
             f"F1 (macro):       {metrics['f1_macro']:.4f}",
-            f"Cohen's Kappa:    {metrics['cohen_kappa']:.4f}",
+            f"Cohen's Kappa:    {metrics['cohen_kappa']}",
         ]
 
         if 'auc_macro' in metrics:
@@ -209,9 +169,7 @@ class MetricsCalculator:
 
 
 def calculate_sensitivity_specificity(
-    y_true: np.ndarray,
-    y_pred: np.ndarray,
-    class_index: int
+    y_true: np.ndarray, y_pred: np.ndarray, class_index: int
 ) -> Tuple[float, float]:
     """Calculate sensitivity and specificity for a specific class.
 
@@ -226,10 +184,10 @@ def calculate_sensitivity_specificity(
     y_true_binary = (y_true == class_index).astype(int)
     y_pred_binary = (y_pred == class_index).astype(int)
 
-    tp = np.sum((y_true_binary == 1) & (y_pred_binary == 1))
-    tn = np.sum((y_true_binary == 0) & (y_pred_binary == 0))
-    fp = np.sum((y_true_binary == 0) & (y_pred_binary == 1))
-    fn = np.sum((y_true_binary == 1) & (y_pred_binary == 0))
+    tp = int(np.sum((y_true_binary == 1) & (y_pred_binary == 1)))
+    tn = int(np.sum((y_true_binary == 0) & (y_pred_binary == 0)))
+    fp = int(np.sum((y_true_binary == 0) & (y_pred_binary == 1)))
+    fn = int(np.sum((y_true_binary == 1) & (y_pred_binary == 0)))
 
     sensitivity = tp / (tp + fn) if (tp + fn) > 0 else 0.0
     specificity = tn / (tn + fp) if (tn + fp) > 0 else 0.0
@@ -242,7 +200,7 @@ def calculate_bootstrap_confidence_interval(
     y_pred: np.ndarray,
     metric_func,
     n_bootstrap: int = 1000,
-    confidence_level: float = 0.95
+    confidence_level: float = 0.95,
 ) -> Tuple[float, float, float]:
     """Calculate bootstrap confidence interval for a metric.
 
@@ -272,3 +230,48 @@ def calculate_bootstrap_confidence_interval(
     upper = np.percentile(bootstrap_scores, (1 - alpha / 2) * 100)
 
     return metric_value, lower, upper
+
+
+def grouped_intervals(y_true, y_pred, groups, class_names, *, seed=42, draws=1000):
+    """Percentile intervals for image-level metrics, resampling entire groups.
+
+    Every view of each sampled lesion is included together. These intervals
+    quantify sampling variation for this fixed model, not retraining variance.
+    """
+    y_true = np.asarray(y_true)
+    y_pred = np.asarray(y_pred)
+    if not len(y_true) or len(groups) != len(y_true) or y_pred.shape != y_true.shape:
+        raise ValueError("Each prediction needs exactly one group and label.")
+    if draws < 2 or not all(groups):
+        raise ValueError("At least two draws and complete group IDs are required.")
+    unique, inverse = np.unique(groups, return_inverse=True)
+    n = len(class_names)
+    by_group = np.zeros((len(unique), n, n), dtype=np.int64)
+    np.add.at(by_group, (inverse, y_true, y_pred), 1)
+
+    rng = np.random.default_rng(seed)
+    accuracy = np.empty(draws)
+    f1 = np.empty(draws)
+    recall = np.full((draws, n), np.nan)
+    for i in range(draws):
+        sampled = rng.integers(len(unique), size=len(unique))
+        matrix = by_group[sampled].sum(axis=0)
+        tp = matrix.diagonal()
+        support = matrix.sum(axis=1)
+        accuracy[i] = tp.sum() / matrix.sum()
+        f1[i] = (2 * tp / np.maximum(1, support + matrix.sum(axis=0))).mean()
+        np.divide(tp, support, where=support > 0, out=recall[i])
+
+    def limits(values):
+        valid = values[np.isfinite(values)]
+        return np.quantile(valid, [0.025, 0.975]).tolist() if len(valid) else None
+
+    return {
+        "groups": len(unique),
+        "draws": draws,
+        "seed": seed,
+        "confidence": 0.95,
+        "accuracy": limits(accuracy),
+        "f1_macro": limits(f1),
+        "recall": {name: limits(recall[:, i]) for i, name in enumerate(class_names)},
+    }

@@ -1,135 +1,42 @@
-# Dataset Documentation
+# Data preparation and audits
 
-## Supported Datasets
+## HAM10000
 
-### 1. HAM10000
-
-The Human Against Machine with 10000 training images dataset.
-
-**Details:**
-- 10,015 dermatoscopic images
-- 7 lesion types
-- Image size: 600x450 pixels
-- Source: https://www.kaggle.com/datasets/kmader/skin-cancer-mnist-ham10000
-
-**Class Distribution:**
-| Class | Description | Count |
-|-------|-------------|-------|
-| melanoma (mel) | Malignant | 1113 |
-| melanocytic_nevus (nv) | Benign | 6705 |
-| basal_cell_carcinoma (bcc) | Malignant | 514 |
-| actinic_keratosis (akiec) | Pre-cancerous | 327 |
-| benign_keratosis (bkl) | Benign | 1099 |
-| dermatofibroma (df) | Benign | 115 |
-| vascular_lesion (vasc) | Benign | 142 |
-
-### 2. ISIC Archive
-
-International Skin Imaging Collaboration archive.
-
-**Details:**
-- Large-scale skin lesion dataset
-- Variable image sizes
-- Updated regularly
-- Source: https://www.isic-archive.com/
-
-### 3. Custom Dataset
-
-Create your own dataset with folder structure:
-
-```
-data/
-├── melanoma/
-│   ├── image1.jpg
-│   ├── image2.jpg
-│   └── ...
-├── melanocytic_nevus/
-│   ├── image1.jpg
-│   └── ...
-└── ... (7 classes)
-```
-
-## Data Preparation
-
-### Using HAM10000
+The default training directory is `data/grouped`. Earlier image-level splits under `data/processed` can place multiple views of one lesion in different partitions. Keep those files separate and prepare a new dataset from the original metadata.
 
 ```bash
-python scripts/prepare_data.py \
-    --source /path/to/ham10000 \
-    --metadata /path/to/ham10000/HAM10000_metadata.csv \
-    --output data/processed \
-    --format ham10000
+DATA=data/raw/skin-cancer-mnist-ham10000
+python scripts/prepare_data.py --source "$DATA" --format ham10000 --dry-run
+python scripts/prepare_data.py --source "$DATA" --format ham10000 --operation hardlink
+python scripts/audit_data.py data/grouped --metadata "$DATA/HAM10000_metadata.csv" --require-groups
 ```
 
-### Using Custom Dataset
+The metadata must include `image_id`, `dx` and `lesion_id`. The script indexes the JPEGs in the source tree by stem. Use `--metadata` or `--image-dir` for other layouts. Review any skipped files before training.
+
+The splitter groups images by lesion ID within each label. It sorts by group size, randomizes equal-sized groups with a fixed seed, and places each group into the partition with the largest proportional shortfall. This distributes multi-view lesions across partitions while keeping a particular lesion together. The default ratios are 70%, 15% and 15%. They are targets because a group is indivisible.
+
+The manifest records split, class, group ID, source and destination. The loader checks the class mapping, missing or extra images, repeated source paths and groups spanning partitions. It rejects older HAM10000 manifests that lack lesion IDs when the source path identifies HAM10000.
+
+### Audit an older split
 
 ```bash
-python scripts/prepare_data.py \
-    --source /path/to/images \
-    --output data/processed \
-    --format folder \
-    --split train:0.7 val:0.15 test:0.15
+python scripts/audit_data.py data/processed --metadata "$DATA/HAM10000_metadata.csv"
 ```
 
-The preparation command writes:
+The audit can recover the group from each original image ID. It checks byte-identical files by first comparing lengths, then hashing only those with matching lengths. It exits nonzero for cross-partition duplicate content, shared groups or missing IDs under `--require-groups`. Exact comparisons cannot detect recropped or recompressed copies. Lesion IDs do not establish patient independence.
 
-```
-data/processed/
-├── train/<class_name>/*.jpg
-├── val/<class_name>/*.jpg
-├── test/<class_name>/*.jpg
-├── manifest.csv
-└── class_to_idx.json
-```
+## Other data sources
 
-Use `--dry-run` to inspect planned split counts without writing files, and `--overwrite` when regenerating an existing prepared dataset.
+For a class-folder dataset, organize images under `source/<label>/`. Existing `train`, `val` and `test` partitions are preserved. For CSV input, provide columns `image_path,label` and optionally `group_id` or `lesion_id`. Each group must have a single label. Without grouping information, samples are split individually.
 
-## Data Augmentation
-
-### Training Augmentations
-
-| Transform | Default | Description |
-|-----------|---------|-------------|
-| RandomHorizontalFlip | 0.5 | Flip image horizontally |
-| RandomVerticalFlip | 0.5 | Flip image vertically |
-| RandomRotation | 15° | Rotate image randomly |
-| ColorJitter | 0.2 | Random color adjustments |
-| RandomErasing | 0.2 | Randomly mask regions |
-| RandomAffine | optional | Translation/scale |
-
-### Preprocessing
-
-- Resize to 224x224 (or custom size)
-- Normalize with ImageNet stats:
-  - Mean: [0.485, 0.456, 0.406]
-  - Std: [0.229, 0.224, 0.225]
-
-## Class Imbalance Handling
-
-The dataset often has class imbalance. Use these strategies:
-
-1. **Class Weights**: Calculate inverse frequency weights
-2. **Oversampling**: Oversample minority classes
-3. **Data Augmentation**: Apply more augmentation to minority classes
-4. **Focal Loss**: Use focal loss for hard examples
-
-```python
-# Using class weights in training
-class_weights = get_class_weights(data_dir, num_classes=7)
-criterion = nn.CrossEntropyLoss(weight=class_weights)
+```bash
+python scripts/prepare_data.py --source /path/to/folders --format folder --output data/grouped
+python scripts/prepare_data.py --source /path/to/images --format csv \
+  --metadata /path/to/metadata.csv --split train:0.8 val:0.1 test:0.1
 ```
 
-## Data Loading
+Choose one command per dataset. Set `data.classes` and `data.num_classes` in your YAML file to match the output `class_to_idx.json`. Each configured class needs training data. Use `--dry-run` to inspect counts. The `--overwrite` option deletes the existing prepared output before writing. Keep the raw source separate.
 
-```python
-from src.data.loader import create_data_loaders
+## Image processing
 
-train_loader, val_loader, test_loader = create_data_loaders(
-    data_dir='data/processed',
-    batch_size=32,
-    image_size=(224, 224),
-    num_workers=4,
-    augmentation_config=config.get('augmentation'),
-    class_names=config['data']['classes']
-)
-```
+Images are oriented from EXIF, converted to RGB, resized to the configured height and width and normalized by channel. The default is 224 × 224 with ImageNet statistics. Training alone enables random flips, rotation, color jitter and erasing. The checkpoint preserves the deterministic preprocessing parameters used by evaluation, inference and export.

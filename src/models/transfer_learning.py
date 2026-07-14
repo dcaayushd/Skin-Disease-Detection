@@ -1,6 +1,6 @@
 """Transfer Learning Models with Pre-trained Architectures"""
 
-from typing import Optional, Dict, Any
+from typing import Dict, Any
 import torch
 import torch.nn as nn
 from torchvision import models
@@ -173,7 +173,7 @@ class VGGTransferModel(TransferLearningModel):
         super().__init__(base_model, num_classes, dropout, freeze_backbone)
 
     def _replace_classifier(self):
-        in_features = self.base_model.classifier[-1].in_features
+        in_features = self.base_model.classifier[0].in_features
         self.base_model.classifier = nn.Sequential(
             nn.Linear(in_features, 256),
             nn.ReLU(inplace=True),
@@ -193,7 +193,7 @@ class MobileNetV3Model(TransferLearningModel):
         dropout: float = 0.5,
         freeze_backbone: bool = False
     ):
-        weights = 'IMAGENET1K_V2' if pretrained else None
+        weights = 'DEFAULT' if pretrained else None
 
         if architecture == 'mobilenet_v3_large':
             base_model = models.mobilenet_v3_large(weights=weights)

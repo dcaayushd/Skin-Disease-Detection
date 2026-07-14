@@ -1,6 +1,10 @@
 """DataLoader Utilities"""
 
+import csv
+import json
+import os
 import random
+import sys
 from collections import defaultdict
 from typing import Optional, Tuple, List, Sequence, Dict
 from pathlib import Path
@@ -9,11 +13,19 @@ import torch
 from torch.utils.data import DataLoader, WeightedRandomSampler
 import numpy as np
 
+from ..labels import SPLIT_NAMES
 from .dataset import SkinDiseaseDataset
-from .transforms import get_transforms
+from .transforms import IMAGENET_MEAN, IMAGENET_STD, get_transforms
 
 
-SPLIT_NAMES = ('train', 'val', 'test')
+def _init_worker(_worker_id: int) -> None:
+    """Keep the macOS torch_shm_manager child from holding Python's tracker open."""
+    if sys.platform == "darwin":
+        from multiprocessing import resource_tracker
+
+        # Spawned workers inherit the tracker pipe. It must stay usable here,
+        # but inheriting it across exec() deadlocks Python 3.13 at shutdown.
+        os.set_inheritable(resource_tracker.getfd(), False)
 
 
 def create_data_loaders(
@@ -27,79 +39,106 @@ def create_data_loaders(
     shuffle: bool = True,
     pin_memory: Optional[bool] = None,
     class_names: Optional[Sequence[str]] = None,
-    seed: int = 42
+    seed: int = 42,
+    persistent_workers: bool = False,
+    mean: Sequence[float] = IMAGENET_MEAN,
+    std: Sequence[float] = IMAGENET_STD,
 ) -> Tuple[DataLoader, DataLoader, DataLoader]:
-    """Create train, validation, and test data loaders.
+    """Build deterministic loaders, with augmentation confined to training."""
+    root = Path(data_dir)
+    if not root.is_dir():
+        raise ValueError(f"Missing {root}. Run scripts/prepare_data.py first.")
 
-    Args:
-        data_dir: Root directory containing data
-        batch_size: Batch size
-        image_size: Target image size
-        num_workers: Number of worker processes
-        val_split: Fraction of data for validation
-        test_split: Fraction of data for testing
-        augmentation_config: Augmentation settings
-        shuffle: Whether to shuffle data
-        pin_memory: Pin memory for faster GPU transfer
-        class_names: Optional explicit class order
-        seed: Random seed for unsplit dataset splitting
-
-    Returns:
-        Tuple of (train_loader, val_loader, test_loader)
-    """
-    data_path = Path(data_dir)
-    if not data_path.exists():
-        raise ValueError(f"Data directory does not exist: {data_path}")
-
-    if pin_memory is None:
-        pin_memory = torch.cuda.is_available()
-
-    if _has_predefined_splits(data_path):
-        return _create_loaders_from_predefined_splits(
-            data_path=data_path,
-            batch_size=batch_size,
-            image_size=image_size,
-            num_workers=num_workers,
-            augmentation_config=augmentation_config,
-            shuffle=shuffle,
-            pin_memory=pin_memory,
-            class_names=class_names,
-        )
-
-    full_dataset = SkinDiseaseDataset(
-        root=data_dir,
-        transform=None,
-        image_size=image_size,
-        class_names=class_names
-    )
-
-    indices = list(range(len(full_dataset)))
-    labels = [label for _, label in full_dataset.samples]
-
-    test_val_size = val_split + test_split
-    if test_val_size >= 1.0 or test_val_size <= 0.0:
-        raise ValueError("val_split + test_split must be between 0 and 1")
-
-    split_ratios = {
-        'train': 1.0 - test_val_size,
-        'val': val_split,
-        'test': test_split,
+    transforms = {
+        name: get_transforms(image_size, name, mean, std, augmentation_config)
+        for name in SPLIT_NAMES
     }
-    split_indices = _stratified_split_indices(indices, labels, split_ratios, seed=seed)
+    if _has_predefined_splits(root):
+        names = list(class_names) if class_names is not None else _discover_split_class_names(root)
+        groups = _check_manifest(root, names)
+        datasets = {
+            name: SkinDiseaseDataset(
+                str(root / name),
+                transform=transforms[name],
+                image_size=image_size,
+                class_names=names,
+            )
+            for name in SPLIT_NAMES
+        }
+        if groups and all(groups.values()):
+            for dataset in datasets.values():
+                dataset.group_ids = [groups[path.relative_to(root)] for path, _ in dataset.samples]
+    else:
+        if any((root / split).is_dir() for split in SPLIT_NAMES):
+            raise ValueError(
+                "Incomplete prepared dataset. Expected train, val and test directories."
+            )
+        if min(val_split, test_split) <= 0 or val_split + test_split >= 1:
+            raise ValueError(
+                "Validation and test fractions must be positive and sum to less than one."
+            )
+        full = SkinDiseaseDataset(data_dir, image_size=image_size, class_names=class_names)
+        ratios = dict(train=1 - val_split - test_split, val=val_split, test=test_split)
+        splits = _stratified_split_indices(
+            list(range(len(full))), [label for _, label in full.samples], ratios, seed
+        )
+        datasets = {
+            name: SubsetDataset(full, splits[name], transforms[name]) for name in SPLIT_NAMES
+        }
 
-    train_dataset = SubsetDataset(full_dataset, split_indices['train'], image_size, augmentation_config)
-    val_dataset = SubsetDataset(full_dataset, split_indices['val'], image_size, None, mode='val')
-    test_dataset = SubsetDataset(full_dataset, split_indices['test'], image_size, None, mode='test')
-
-    return _build_data_loaders(
-        train_dataset=train_dataset,
-        val_dataset=val_dataset,
-        test_dataset=test_dataset,
-        batch_size=batch_size,
-        num_workers=num_workers,
-        shuffle=shuffle,
-        pin_memory=pin_memory,
+    return tuple(
+        DataLoader(
+            datasets[name],
+            batch_size=batch_size,
+            shuffle=shuffle and name == 'train',
+            num_workers=num_workers,
+            persistent_workers=persistent_workers and num_workers > 0,
+            worker_init_fn=_init_worker,
+            pin_memory=torch.cuda.is_available() if pin_memory is None else pin_memory,
+            generator=torch.Generator().manual_seed(seed + i),
+        )
+        for i, name in enumerate(SPLIT_NAMES)
     )
+
+
+def _check_manifest(root: Path, names: List[str]) -> dict:
+    """Reject label drift, stale prepared folders and recorded group overlap."""
+    mapping = root / 'class_to_idx.json'
+    if mapping.is_file() and json.loads(mapping.read_text()) != dict(zip(names, range(len(names)))):
+        raise ValueError("Class order differs from class_to_idx.json.")
+    extras = set(_discover_split_class_names(root)) - set(names)
+    if extras:
+        raise ValueError(f"Unexpected class folders: {sorted(extras)}")
+    manifest = root / 'manifest.csv'
+    if not manifest.is_file():
+        return {}
+    seen, expected, sources = {}, {}, set()
+    with manifest.open(newline='') as handle:
+        for row in csv.DictReader(handle):
+            group = row.get('group_id')
+            if not group and 'ham10000' in row['source_path'].lower():
+                raise ValueError(
+                    "Legacy HAM10000 split without lesion IDs. Re-run scripts/prepare_data.py."
+                )
+            if row['source_path'] in sources:
+                raise ValueError("Duplicate source image in manifest.")
+            sources.add(row['source_path'])
+            key = group or row['source_path']
+            if seen.setdefault(key, row['split']) != row['split']:
+                raise ValueError(f"Group {key} appears in multiple splits.")
+            relative = Path(row['split'], row['label'], Path(row['dest_path']).name)
+            if relative in expected:
+                raise ValueError(f"Duplicate manifest entry: {relative}")
+            expected[relative] = group
+    actual = {
+        p.relative_to(root)
+        for split in SPLIT_NAMES
+        for p in (root / split).rglob('*')
+        if SkinDiseaseDataset._is_image(p)
+    }
+    if actual != expected.keys():
+        raise ValueError("Prepared images differ from manifest.csv. Rebuild the splits.")
+    return expected
 
 
 def _has_predefined_splits(data_path: Path) -> bool:
@@ -114,50 +153,6 @@ def _has_predefined_splits(data_path: Path) -> bool:
     )
 
 
-def _create_loaders_from_predefined_splits(
-    data_path: Path,
-    batch_size: int,
-    image_size: Tuple[int, int],
-    num_workers: int,
-    augmentation_config: Optional[dict],
-    shuffle: bool,
-    pin_memory: bool,
-    class_names: Optional[Sequence[str]],
-) -> Tuple[DataLoader, DataLoader, DataLoader]:
-    """Create loaders from prepared train/val/test folders."""
-    if class_names is None:
-        class_names = _discover_split_class_names(data_path)
-
-    train_dataset = SkinDiseaseDataset(
-        root=str(data_path / 'train'),
-        transform=get_transforms(image_size=image_size, mode='train', augmentation_config=augmentation_config),
-        image_size=image_size,
-        class_names=class_names,
-    )
-    val_dataset = SkinDiseaseDataset(
-        root=str(data_path / 'val'),
-        transform=get_transforms(image_size=image_size, mode='val'),
-        image_size=image_size,
-        class_names=class_names,
-    )
-    test_dataset = SkinDiseaseDataset(
-        root=str(data_path / 'test'),
-        transform=get_transforms(image_size=image_size, mode='test'),
-        image_size=image_size,
-        class_names=class_names,
-    )
-
-    return _build_data_loaders(
-        train_dataset=train_dataset,
-        val_dataset=val_dataset,
-        test_dataset=test_dataset,
-        batch_size=batch_size,
-        num_workers=num_workers,
-        shuffle=shuffle,
-        pin_memory=pin_memory,
-    )
-
-
 def _discover_split_class_names(data_path: Path) -> List[str]:
     labels = set()
     for split in SPLIT_NAMES:
@@ -167,46 +162,10 @@ def _discover_split_class_names(data_path: Path) -> List[str]:
         labels.update(child.name for child in split_dir.iterdir() if child.is_dir())
 
     known = [label for label in SkinDiseaseDataset.DEFAULT_CLASS_NAMES if label in labels]
-    custom = sorted(label for label in labels if label not in SkinDiseaseDataset.DEFAULT_CLASS_NAMES)
+    custom = sorted(
+        label for label in labels if label not in SkinDiseaseDataset.DEFAULT_CLASS_NAMES
+    )
     return known + custom
-
-
-def _build_data_loaders(
-    train_dataset,
-    val_dataset,
-    test_dataset,
-    batch_size: int,
-    num_workers: int,
-    shuffle: bool,
-    pin_memory: bool,
-) -> Tuple[DataLoader, DataLoader, DataLoader]:
-    """Create torch DataLoader instances with production-safe defaults."""
-    train_loader = DataLoader(
-        train_dataset,
-        batch_size=batch_size,
-        shuffle=shuffle,
-        num_workers=num_workers,
-        pin_memory=pin_memory,
-        drop_last=False
-    )
-
-    val_loader = DataLoader(
-        val_dataset,
-        batch_size=batch_size,
-        shuffle=False,
-        num_workers=num_workers,
-        pin_memory=pin_memory
-    )
-
-    test_loader = DataLoader(
-        test_dataset,
-        batch_size=batch_size,
-        shuffle=False,
-        num_workers=num_workers,
-        pin_memory=pin_memory
-    )
-
-    return train_loader, val_loader, test_loader
 
 
 def _split_counts(n_items: int, ratios: Dict[str, float]) -> Dict[str, int]:
@@ -261,21 +220,12 @@ def _stratified_split_indices(
 class SubsetDataset:
     """Subset of a dataset with transforms."""
 
-    def __init__(
-        self,
-        dataset: SkinDiseaseDataset,
-        indices: List[int],
-        image_size: Tuple[int, int],
-        augmentation_config: Optional[dict],
-        mode: str = 'train'
-    ):
+    def __init__(self, dataset, indices, transform):
         self.dataset = dataset
         self.indices = indices
-        self.transform = get_transforms(
-            image_size=image_size,
-            mode=mode,
-            augmentation_config=augmentation_config
-        )
+        self.transform = transform
+        self.samples = [dataset.samples[i] for i in indices]
+        self.class_names = dataset.class_names
 
     def __len__(self) -> int:
         return len(self.indices)
@@ -288,8 +238,7 @@ class SubsetDataset:
 
 
 def create_weighted_sampler(
-    dataset: SkinDiseaseDataset,
-    indices: List[int]
+    dataset: SkinDiseaseDataset, indices: List[int]
 ) -> WeightedRandomSampler:
     """Create weighted sampler for imbalanced datasets.
 
@@ -300,18 +249,14 @@ def create_weighted_sampler(
     Returns:
         WeightedRandomSampler
     """
-    labels = [dataset[i][1] for i in indices]
+    labels = [dataset.samples[i][1] for i in indices]
 
     class_counts = np.bincount(labels)
-    class_weights = 1.0 / class_counts
+    class_weights = 1.0 / np.maximum(class_counts, 1)
 
     weights = [class_weights[label] for label in labels]
 
-    sampler = WeightedRandomSampler(
-        weights=weights,
-        num_samples=len(weights),
-        replacement=True
-    )
+    sampler = WeightedRandomSampler(weights=weights, num_samples=len(weights), replacement=True)
 
     return sampler
 
@@ -323,7 +268,7 @@ def create_stratified_loader(
     num_workers: int = 4,
     mode: str = 'train',
     augmentation_config: Optional[dict] = None,
-    class_names: Optional[Sequence[str]] = None
+    class_names: Optional[Sequence[str]] = None,
 ) -> DataLoader:
     """Create a single stratified data loader.
 
@@ -339,16 +284,11 @@ def create_stratified_loader(
         DataLoader
     """
     transform = get_transforms(
-        image_size=image_size,
-        mode=mode,
-        augmentation_config=augmentation_config
+        image_size=image_size, mode=mode, augmentation_config=augmentation_config
     )
 
     dataset = SkinDiseaseDataset(
-        root=data_dir,
-        transform=transform,
-        image_size=image_size,
-        class_names=class_names
+        root=data_dir, transform=transform, image_size=image_size, class_names=class_names
     )
 
     shuffle = mode == 'train'
@@ -359,16 +299,15 @@ def create_stratified_loader(
         shuffle=shuffle,
         num_workers=num_workers,
         pin_memory=torch.cuda.is_available(),
-        drop_last=mode == 'train'
+        worker_init_fn=_init_worker,
+        drop_last=mode == 'train',
     )
 
     return loader
 
 
 def get_class_weights(
-    data_dir: str,
-    num_classes: int = 7,
-    class_names: Optional[Sequence[str]] = None
+    data_dir: str, num_classes: int = 7, class_names: Optional[Sequence[str]] = None
 ) -> torch.Tensor:
     """Calculate class weights for imbalanced datasets.
 

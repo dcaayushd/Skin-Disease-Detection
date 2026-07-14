@@ -22,19 +22,14 @@ def get_scheduler(
     """
     scheduler_name = scheduler_name.lower()
 
-    if scheduler_name == 'reduce_on_plateau' or scheduler_name == 'plateau':
+    if scheduler_name in {'reduce_on_plateau', 'reducelronplateau', 'plateau'}:
         scheduler_kwargs = {
             'mode': kwargs.get('mode', 'min'),
             'factor': kwargs.get('factor', 0.5),
             'patience': kwargs.get('patience', 5),
             'min_lr': kwargs.get('min_lr', 1e-6),
-            'verbose': kwargs.get('verbose', True),
         }
-        try:
-            return optim.lr_scheduler.ReduceLROnPlateau(optimizer, **scheduler_kwargs)
-        except TypeError:
-            scheduler_kwargs.pop('verbose', None)
-            return optim.lr_scheduler.ReduceLROnPlateau(optimizer, **scheduler_kwargs)
+        return optim.lr_scheduler.ReduceLROnPlateau(optimizer, **scheduler_kwargs)
 
     elif scheduler_name == 'step':
         return optim.lr_scheduler.StepLR(

@@ -1,232 +1,59 @@
-# API Documentation
+# Local inference API
 
-## Python API
-
-### SkinDiseasePredictor
-
-Main class for making predictions.
-
-```python
-from src.inference.predictor import SkinDiseasePredictor
-
-# Initialize predictor
-predictor = SkinDiseasePredictor(
-    model_path='models/checkpoints/best_model.pth',
-    device='auto',
-    model_type='resnet50',
-    num_classes=7,
-    image_size=(224, 224)
-)
-
-# Single image prediction
-result = predictor.predict('path/to/image.jpg')
-print(result['class'], result['confidence'])
-
-# From PIL Image
-result = predictor.predict_from_pil(image)
-
-# Top-k predictions
-top_k = predictor.get_top_k_predictions('image.jpg', k=3)
-```
-
-**Response Format:**
-```python
-{
-    'class': 'melanoma',
-    'class_id': 0,
-    'confidence': 0.87,
-    'probability': 0.87,
-    'probabilities': {
-        'melanoma': 0.87,
-        'melanocytic_nevus': 0.10,
-        ...
-    },
-    'threshold_met': True
-}
-```
-
-### BatchPredictor
-
-Process multiple images efficiently.
-
-```python
-from src.inference.predictor import BatchPredictor
-
-batch = BatchPredictor(predictor, batch_size=32)
-results = batch.predict_directory('path/to/images/')
-batch.save_predictions(results, 'predictions.json')
-```
-
-## REST API
-
-Start the server:
-```bash
-MODEL_PATH=models/checkpoints/best_model.pth \
-uvicorn src.inference.api:app --host 0.0.0.0 --port 8000
-```
-
-### Endpoints
-
-#### GET /
-API information.
-
-**Response:**
-```json
-{
-  "message": "Skin Disease Detection API",
-  "version": "1.0.0",
-  "endpoints": ["/health", "/predict", ...]
-}
-```
-
-#### GET /health
-Health check endpoint.
-
-**Response:**
-```json
-{
-  "status": "healthy",
-  "model_loaded": true,
-  "device": "cuda",
-  "model_path": "models/checkpoints/best_model.pth"
-}
-```
-
-#### GET /classes
-Get supported classes.
-
-**Response:**
-```json
-{
-  "classes": ["melanoma", "melanocytic_nevus", ...],
-  "num_classes": 7
-}
-```
-
-#### GET /model_info
-Get model information.
-
-**Response:**
-```json
-{
-  "model_path": "models/checkpoints/best_model.pth",
-  "num_classes": 7,
-  "image_size": [224, 224],
-  "classes": [...],
-  "device": "cuda"
-}
-```
-
-#### POST /predict
-Predict on a single image.
-
-**Parameters:**
-- `file` (UploadFile): Image file
-- `threshold` (float, optional): Confidence threshold (default: 0.5)
-
-**Response:**
-```json
-{
-  "filename": "image.jpg",
-  "result": {
-    "class": "melanoma",
-    "confidence": 0.87,
-    "probabilities": {...}
-  }
-}
-```
-
-#### POST /predict_batch
-Predict on multiple images.
-
-**Parameters:**
-- `files` (List[UploadFile]): List of image files (max 50)
-- `threshold` (float, optional): Confidence threshold
-
-**Response:**
-```json
-{
-  "total_images": 5,
-  "results": [
-    {"filename": "img1.jpg", "result": {...}},
-    {"filename": "img2.jpg", "result": {...}}
-  ]
-}
-```
-
-#### POST /predict_url
-Predict from image URL.
-
-**Parameters:**
-- `url` (str): Image URL
-- `threshold` (float, optional): Confidence threshold
-
-**Response:**
-```json
-{
-  "url": "https://example.com/image.jpg",
-  "result": {...}
-}
-```
-
-#### POST /top_k
-Get top-k predictions.
-
-**Parameters:**
-- `file` (UploadFile): Image file
-- `k` (int): Number of top predictions (default: 3)
-
-**Response:**
-```json
-{
-  "filename": "image.jpg",
-  "top_k": [
-    {"class": "melanoma", "class_id": 0, "confidence": 0.87},
-    {"class": "melanocytic_nevus", "class_id": 1, "confidence": 0.10}
-  ]
-}
-```
-
-## Environment Variables
-
-| Variable | Default | Description |
-|----------|---------|-------------|
-| MODEL_PATH | models/checkpoints/best_model.pth | Path to model checkpoint |
-| DEVICE | auto | Device to use (auto/cuda/mps/cpu) |
-
-## Example Usage
-
-### cURL
+Start the server from the repository root. The checkpoint is loaded once at startup.
 
 ```bash
-# Health check
-curl -X GET http://localhost:8000/health
-
-# Predict single image
-curl -X POST -F "file=@image.jpg" http://localhost:8000/predict
-
-# Batch prediction
-curl -X POST -F "files=@img1.jpg" -F "files=@img2.jpg" http://localhost:8000/predict_batch
+MODEL_PATH=models/checkpoints/calibrated.pth DEVICE=auto \
+  python -m uvicorn src.inference.api:app --host 127.0.0.1 --port 8000
 ```
 
-### Python Requests
+Open [the workspace](http://127.0.0.1:8000/) or [the interactive API reference](http://127.0.0.1:8000/docs). Use this service locally. It has no authentication or production traffic controls.
+
+## Routes
+
+| Method | Path | Behavior |
+| --- | --- | --- |
+| GET | `/` | HTML for browsers requesting HTML, otherwise a JSON service description |
+| GET | `/health` | Model availability, device and enabled example names and labels |
+| GET | `/classes` | Ordered label list and output count |
+| GET | `/model_info` | Architecture, device, model size, preprocessing dimensions, calibration and aggregate performance when saved |
+| POST | `/predict` | Multipart field `file`. Optional `threshold` in [0, 1] and `explain=true` |
+| POST | `/predict_batch` | Up to 50 repeated `files` fields. Returns results or per-file errors in submission order |
+| POST | `/top_k` | One `file` and a positive integer `k`, capped at the number of classes |
+| POST | `/predict_url` | Retired. Returns 410 and does not fetch remote resources |
+
+The server accepts still JPEG, PNG and WebP images up to 10 MiB and 16 million pixels each. It checks the decoded format. Individual failures return 413 for excessive size, 415 for unreadable or unsupported images, 422 for invalid parameters or 503 for an unavailable model. Batch items have independent decode errors. The service does not maintain an upload archive.
+
+```bash
+curl -F "file=@example.jpg" "http://127.0.0.1:8000/predict?threshold=0.6&explain=true"
+curl -F "files=@first.jpg" -F "files=@second.jpg" http://127.0.0.1:8000/predict_batch
+curl -F "file=@example.jpg" "http://127.0.0.1:8000/top_k?k=3"
+```
+
+A single response contains `filename` and `result`. The latter has `class`, `class_id`, `confidence`, `probability`, `probabilities`, `threshold` and `threshold_met`. The two scalar score fields have the same value. The threshold only flags the leading score and never changes the ranking. The 0.5 default is a display convention with no clinical validation.
+
+With `explain=true`, the result also includes a row-major `heatmap` of integers from 0 to 255, or null if the top logit has no positive activation on the selected layer. This overlay describes model behavior.
+
+## Python
 
 ```python
-import requests
+from src.inference.predictor import BatchPredictor, SkinDiseasePredictor
 
-# Single prediction
-with open('image.jpg', 'rb') as f:
-    response = requests.post(
-        'http://localhost:8000/predict',
-        files={'file': f}
-    )
-    print(response.json())
+predictor = SkinDiseasePredictor("models/checkpoints/calibrated.pth")
+result = predictor.predict("example.jpg", threshold=0.6)
+ranked = predictor.get_top_k_predictions("example.jpg", k=3)
+directory = BatchPredictor(predictor, batch_size=16)
+directory.save_predictions(directory.predict_directory("images"), "scores.json")
 ```
 
-### JavaScript
+Use `predict_from_pil(image, explain=True)` for an explanation. Use `predict_tensors(batch)` for an already normalized NCHW tensor and a consistent list result, including a batch of one.
 
-```javascript
-// Fetch from URL
-const response = await fetch('http://localhost:8000/predict_url?url=https://example.com/image.jpg');
-const result = await response.json();
-```
+## Configuration
+
+| Setting | Default | Effect |
+| --- | --- | --- |
+| `MODEL_PATH` | `models/checkpoints/best_model.pth` | Path to a trusted PyTorch checkpoint |
+| `DEVICE` | `auto` | CUDA, MPS or CPU |
+| `SAMPLE_DIR` | Unset | Opt in to serving up to seven known HAM10000 files under a prepared test folder |
+
+The local `scripts/predict.py --demo` launcher enables the examples on loopback unless `--no-samples` is passed. It reads the model from `--model`. Run it with the post-calibration checkpoint to display per-class evaluation and confidence intervals.

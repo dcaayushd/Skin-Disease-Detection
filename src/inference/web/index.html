@@ -1,0 +1,200 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>DermaLens · Image analysis</title>
+    <link rel="icon" href="/assets/mark.svg" />
+    <link rel="stylesheet" href="/assets/style.css" />
+    <script defer src="/assets/app.js"></script>
+  </head>
+  <body>
+    <header>
+      <div class="shell header-inner">
+        <a class="brand" href="#analysis"
+          ><img width="34" height="34" src="/assets/mark.svg" alt="" />DermaLens</a
+        >
+        <nav aria-label="Workspace">
+          <a href="#analysis" aria-current="page"
+            ><svg><use href="/assets/icons.svg#scan" /></svg>Analysis</a
+          >
+          <a href="#history"
+            ><svg><use href="/assets/icons.svg#history" /></svg>History</a
+          >
+          <a href="#model"
+            ><svg><use href="/assets/icons.svg#chip" /></svg>Model details</a
+          >
+        </nav>
+        <div class="utility">
+          <span id="status" role="status">Connecting</span>
+          <button class="icon" data-help aria-label="Help">
+            <svg><use href="/assets/icons.svg#help" /></svg>
+          </button>
+        </div>
+      </div>
+    </header>
+    <main class="shell">
+      <section id="analysis">
+        <div class="page-title">
+          <div>
+            <h1>Image analysis</h1>
+            <p>Explore predictions for dermoscopic images. For research use only.</p>
+          </div>
+          <button id="upload" class="primary">
+            <svg><use href="/assets/icons.svg#upload" /></svg>Upload image
+          </button>
+          <input type="file" id="file" accept="image/jpeg,image/png,image/webp" hidden />
+        </div>
+        <div id="notice" role="alert" hidden></div>
+        <div class="workspace">
+          <section class="card viewer">
+            <div class="section-title">
+              <h2>
+                <svg><use href="/assets/icons.svg#image" /></svg>Image viewer
+              </h2>
+              <div class="switch" role="group" aria-label="Display mode">
+                <button id="original" aria-pressed="true">Original</button>
+                <button id="heatmap" aria-pressed="false" disabled>
+                  <svg><use href="/assets/icons.svg#layers" /></svg>Grad-CAM
+                </button>
+              </div>
+            </div>
+            <div
+              id="stage"
+              tabindex="0"
+              aria-label="Image viewer. Drop an image here or use plus and minus to zoom."
+            >
+              <button class="drop" id="browse">
+                <svg><use href="/assets/icons.svg#upload" /></svg>
+                <strong>Drop a dermoscopic image here</strong>
+                <span>Browse files</span>
+                <small>JPEG, PNG or WebP · Up to 10 MiB</small>
+              </button>
+              <div id="canvas" hidden>
+                <img id="photo" draggable="false" alt="Selected dermoscopic image" />
+                <canvas id="map" hidden aria-label="Grad-CAM heatmap"></canvas>
+              </div>
+              <div id="image-tools" hidden>
+                <div class="zoom">
+                  <button class="icon" id="minus" aria-label="Zoom out">
+                    <svg><use href="/assets/icons.svg#minus" /></svg>
+                  </button>
+                  <button id="reset" aria-label="Reset zoom" title="Reset zoom">100%</button>
+                  <button class="icon" id="plus" aria-label="Zoom in">
+                    <svg><use href="/assets/icons.svg#plus" /></svg>
+                  </button>
+                </div>
+                <button class="icon" id="expand" aria-label="Expand viewer">
+                  <svg><use href="/assets/icons.svg#expand" /></svg>
+                </button>
+              </div>
+            </div>
+            <div class="file-row" id="file-row" hidden>
+              <span id="filename"></span><span class="tag" id="sample-tag">Sample</span>
+              <span id="dimensions"></span>
+              <button class="icon" id="remove" aria-label="Remove image">
+                <svg><use href="/assets/icons.svg#close" /></svg>
+              </button>
+            </div>
+            <p id="cam-note" hidden>
+              Warmer areas contributed more to the top score. This map cannot outline the lesion.
+            </p>
+            <div class="samples" hidden>
+              <div class="section-title">
+                <h3>Sample images</h3>
+                <span>HAM10000</span>
+              </div>
+              <div id="examples"></div>
+            </div>
+          </section>
+          <section class="card results">
+            <div class="section-title">
+              <h2>
+                <svg><use href="/assets/icons.svg#chart" /></svg>Analysis results
+              </h2>
+              <a href="#model" class="model-tag" id="model-name" hidden></a>
+            </div>
+            <div id="pending" role="status">
+              <svg><use href="/assets/icons.svg#scan" /></svg
+              ><strong id="message">Waiting for image</strong>
+              <p id="hint">Upload an image to see the class scores.</p>
+            </div>
+            <div id="scored" hidden>
+              <div class="summary" aria-live="polite">
+                <div><span id="top-label">Top prediction</span><strong id="prediction"></strong></div>
+                <div id="ring"><span id="percent"></span></div>
+              </div>
+              <div id="reference" hidden></div>
+              <p id="caution" hidden></p>
+              <div class="distribution-title">
+                <h3>Class probabilities</h3>
+                <button class="icon" data-help aria-label="About class probabilities">
+                  <svg><use href="/assets/icons.svg#info" /></svg>
+                </button>
+              </div>
+              <ol id="scores"></ol>
+            </div>
+            <button id="download" class="outline" disabled>
+              <svg><use href="/assets/icons.svg#download" /></svg>Download report
+            </button>
+          </section>
+        </div>
+      </section>
+      <section id="history" hidden>
+        <div class="page-title">
+          <div>
+            <h1>Session history</h1>
+            <p>Up to 20 images stay in this tab until you clear them or reload the page.</p>
+          </div>
+          <button class="outline" id="clear">Clear history</button>
+        </div>
+        <div class="card" id="entries"></div>
+      </section>
+      <section id="model" hidden>
+        <div class="page-title">
+          <div>
+            <h1>Model details</h1>
+            <p>Configuration and measured performance of the loaded checkpoint.</p>
+          </div>
+        </div>
+        <div id="details" class="card"></div>
+      </section>
+      <footer>
+        <svg><use href="/assets/icons.svg#shield" /></svg
+        ><span
+          ><b>For research use only.</b> Model predictions cannot diagnose or rule out a skin
+          condition.</span
+        >
+      </footer>
+    </main>
+    <dialog id="help">
+      <div class="section-title">
+        <h2>Using DermaLens</h2>
+        <button class="icon" id="close" aria-label="Close help">
+          <svg><use href="/assets/icons.svg#close" /></svg>
+        </button>
+      </div>
+      <h3>Image input</h3>
+      <p>
+        Choose a sample or drop a single dermoscopic image onto the viewer. JPEG, PNG and WebP files up
+        to 10 MiB and 16 megapixels are supported. Only use images you have permission to process.
+      </p>
+      <h3>Reading the scores</h3>
+      <p>
+        The model ranks its known classes for every input, including unrelated images. Scores are
+        relative to those classes. A score below 50% for the leading class triggers a review flag. This
+        is a display threshold only.
+      </p>
+      <h3>Grad-CAM</h3>
+      <p>
+        The overlay shows which regions contributed to the top class. Drag to pan when zoomed in. Select
+        the zoom percentage to reset.
+      </p>
+      <h3>Privacy</h3>
+      <p>
+        Images go to this app’s inference server. The app keeps no image archive. Session history lives
+        in browser memory and downloads are saved on your device.
+      </p>
+    </dialog>
+  </body>
+</html>

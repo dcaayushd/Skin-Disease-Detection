@@ -1,9 +1,7 @@
 """Custom CNN Architecture for Skin Disease Detection"""
 
-from typing import Optional, List
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 
 from .base import BaseModel
 

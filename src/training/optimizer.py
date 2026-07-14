@@ -1,6 +1,6 @@
 """Optimizer Configurations"""
 
-from typing import Optional, Dict, Any
+from typing import Dict, Any
 import torch
 import torch.nn as nn
 import torch.optim as optim
@@ -12,6 +12,7 @@ def get_optimizer(
     learning_rate: float = 0.001,
     weight_decay: float = 0.0001,
     momentum: float = 0.9,
+    head_lr_multiplier: float = 1.0,
     **kwargs
 ) -> optim.Optimizer:
     """Get optimizer by name.
@@ -29,16 +30,26 @@ def get_optimizer(
     """
     optimizer_name = optimizer_name.lower()
 
+    parameters = model.parameters()
+    if hasattr(model, 'base_model') and head_lr_multiplier != 1:
+        base = model.base_model
+        head = base.fc if hasattr(base, 'fc') else base.classifier
+        head_params = set(head.parameters())
+        parameters = [
+            {'params': [p for p in model.parameters() if p not in head_params]},
+            {'params': head.parameters(), 'lr': learning_rate * head_lr_multiplier},
+        ]
+
     if optimizer_name == 'adam':
         return optim.Adam(
-            model.parameters(),
+            parameters,
             lr=learning_rate,
             weight_decay=weight_decay
         )
 
     elif optimizer_name == 'adamw':
         return optim.AdamW(
-            model.parameters(),
+            parameters,
             lr=learning_rate,
             weight_decay=weight_decay,
             **kwargs
@@ -46,7 +57,7 @@ def get_optimizer(
 
     elif optimizer_name == 'sgd':
         return optim.SGD(
-            model.parameters(),
+            parameters,
             lr=learning_rate,
             momentum=momentum,
             weight_decay=weight_decay,
@@ -55,7 +66,7 @@ def get_optimizer(
 
     elif optimizer_name == 'rmsprop':
         return optim.RMSprop(
-            model.parameters(),
+            parameters,
             lr=learning_rate,
             weight_decay=weight_decay,
             momentum=momentum,
@@ -64,7 +75,7 @@ def get_optimizer(
 
     elif optimizer_name == 'adagrad':
         return optim.Adagrad(
-            model.parameters(),
+            parameters,
             lr=learning_rate,
             weight_decay=weight_decay,
             **kwargs
@@ -72,7 +83,7 @@ def get_optimizer(
 
     elif optimizer_name == 'adamax':
         return optim.Adamax(
-            model.parameters(),
+            parameters,
             lr=learning_rate,
             weight_decay=weight_decay,
             **kwargs

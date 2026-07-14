@@ -1,10 +1,9 @@
 """Ensemble Model for Improved Predictions"""
 
-from typing import List, Optional, Dict, Any
+from typing import List, Optional
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from collections import OrderedDict
 
 from .base import BaseModel
 
@@ -59,7 +58,7 @@ class EnsembleModel(BaseModel):
 
         for model in self.models:
             with torch.no_grad():
-                output = model(x)
+                output = model(x) / getattr(model, 'temperature', 1.0)
                 outputs.append(output)
 
         if self.strategy == 'voting':
@@ -116,7 +115,7 @@ class EnsembleModel(BaseModel):
         for model in self.models:
             model.eval()
             with torch.no_grad():
-                output = model(x)
+                output = model(x) / getattr(model, 'temperature', 1.0)
                 probs = F.softmax(output, dim=1)
                 outputs.append(probs)
 
@@ -226,19 +225,17 @@ def create_ensemble(
     Returns:
         EnsembleModel instance
     """
-    from .transfer_learning import get_transfer_model
+    from .runtime import load_checkpoint
 
-    models = []
-    for path in model_paths:
-        model = get_transfer_model(model_type, num_classes=num_classes)
-        checkpoint = torch.load(path, map_location=device)
-        if 'model_state_dict' in checkpoint:
-            model.load_state_dict(checkpoint['model_state_dict'])
-        else:
-            model.load_state_dict(checkpoint)
-        models.append(model)
-
-    return EnsembleModel(models, strategy=strategy)
+    if not model_paths:
+        raise ValueError("At least one checkpoint is required.")
+    config = {'model': {'architecture': model_type}, 'data': {'num_classes': num_classes}}
+    models = [load_checkpoint(path, device, config) for path in model_paths]
+    for model in models[1:]:
+        for key in ('class_names', 'image_size', 'mean', 'std'):
+            if list(getattr(model, key)) != list(getattr(models[0], key)):
+                raise ValueError(f"Inconsistent {key} in ensemble checkpoints.")
+    return EnsembleModel(models, strategy=strategy).eval()
 
 
 def add_model_to_ensemble(

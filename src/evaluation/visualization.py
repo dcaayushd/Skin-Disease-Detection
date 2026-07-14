@@ -4,22 +4,13 @@ from typing import Optional, List, Tuple
 import numpy as np
 import matplotlib.pyplot as plt
 import seaborn as sns
-import cv2
 import torch
+from ..labels import CLASS_NAMES
+from ..models.attribution import grad_cam
 from sklearn.metrics import roc_curve, auc, precision_recall_curve, average_precision_score
 
 sns.set_style('whitegrid')
 
-
-CLASS_NAMES = [
-    'melanoma',
-    'melanocytic_nevus',
-    'basal_cell_carcinoma',
-    'actinic_keratosis',
-    'benign_keratosis',
-    'dermatofibroma',
-    'vascular_lesion'
-]
 
 COLORS = plt.cm.tab10(np.linspace(0, 1, 10))
 
@@ -115,7 +106,7 @@ def plot_roc_curves(
 
         ax.plot(
             fpr, tpr,
-            color=COLORS[i],
+            color=COLORS[i % len(COLORS)],
             lw=2,
             label=f'{class_names[i]} (AUC = {roc_auc:.3f})'
         )
@@ -176,7 +167,7 @@ def plot_precision_recall(
 
         ax.plot(
             recall, precision,
-            color=COLORS[i],
+            color=COLORS[i % len(COLORS)],
             lw=2,
             label=f'{class_names[i]} (AP = {ap:.3f})'
         )
@@ -273,80 +264,14 @@ class GradCAM:
         """
         self.model = model
         self.target_layer = target_layer
-        self.gradients = None
-        self.activations = None
 
-    def save_gradient(self, grad):
-        self.gradients = grad
-
-    def forward_hook(self, module, input, output):
-        self.activations = output
-        output.register_hook(self.save_gradient)
-
-    def backward_hook(self, module, grad_input, grad_output):
-        self.gradients = grad_output[0]
-
-    def generate_cam(
-        self,
-        input_tensor: torch.Tensor,
-        class_idx: Optional[int] = None
-    ) -> np.ndarray:
-        """Generate Grad-CAM heatmap for input.
-
-        Args:
-            input_tensor: Input image tensor
-            class_idx: Target class index (uses argmax if None)
-
-        Returns:
-            Grad-CAM heatmap
-        """
-        import torch
-
+    def generate_cam(self, input_tensor: torch.Tensor, class_idx: Optional[int] = None) -> np.ndarray:
+        """Upsample the same attribution grid returned by the prediction API."""
         self.model.eval()
-
-        if hasattr(self.model, 'features'):
-            target_layer = self.model.features
-        elif hasattr(self.model, 'base_model'):
-            if hasattr(self.model.base_model, 'features'):
-                target_layer = self.model.base_model.features
-            else:
-                target_layer = self.model.base_model
-        else:
-            for name, module in self.model.named_modules():
-                if isinstance(module, torch.nn.Conv2d):
-                    target_layer = module
-                    break
-            else:
-                raise ValueError("Could not find convolutional layer")
-
-        forward_handle = target_layer.register_forward_hook(self.forward_hook)
-
-        output = self.model(input_tensor)
-
-        if class_idx is None:
-            class_idx = output.argmax(dim=1).item()
-
-        self.model.zero_grad()
-        output[0, class_idx].backward()
-
-        forward_handle.remove()
-
-        gradients = self.gradients.cpu().data.numpy()[0]
-        activations = self.activations.cpu().data.numpy()[0]
-
-        weights = np.mean(gradients, axis=(1, 2))
-
-        cam = np.zeros(activations.shape[1:], dtype=np.float32)
-
-        for i, w in enumerate(weights):
-            cam += w * activations[i]
-
-        cam = np.maximum(cam, 0)
-        cam = cam / (cam.max() + 1e-8)
-
-        cam = cv2.resize(cam, (input_tensor.shape[3], input_tensor.shape[2]))
-
-        return cam
+        _, grid = grad_cam(self.model, input_tensor, class_idx, self.target_layer)
+        return torch.nn.functional.interpolate(
+            grid[None, None], size=input_tensor.shape[-2:], mode="bilinear", align_corners=False
+        )[0, 0].numpy()
 
 
 def plot_gradcam(
@@ -376,12 +301,9 @@ def plot_gradcam(
     axes[1].set_title('Grad-CAM Heatmap')
     axes[1].axis('off')
 
-    heatmap = np.uint8(255 * cam)
-    heatmap = cv2.applyColorMap(heatmap, cv2.COLORMAP_JET)
-    heatmap = cv2.cvtColor(heatmap, cv2.COLOR_BGR2RGB)
-
-    image_uint8 = np.uint8(255 * image)
-    overlay = cv2.addWeighted(image_uint8, 1-alpha, heatmap, alpha, 0)
+    heatmap = plt.get_cmap("jet")(cam)[..., :3]
+    rgb = image / 255.0 if image.dtype == np.uint8 else image
+    overlay = np.clip((1 - alpha) * rgb + alpha * heatmap, 0, 1)
 
     axes[2].imshow(overlay)
     axes[2].set_title('Overlay')

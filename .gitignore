@@ -43,3 +43,9 @@ Thumbs.db
 
 # Kaggle
 kaggle.json
+
+# Grouped training set and local build tools
+data/grouped/
+.venv/
+.ruff_cache/
+.pytest_cache/

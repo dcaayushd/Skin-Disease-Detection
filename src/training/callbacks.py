@@ -2,8 +2,7 @@
 
 import os
 from pathlib import Path
-from typing import Dict, Any, List, Optional
-import json
+from typing import Dict, Any, List
 import csv
 
 import torch
@@ -300,11 +299,9 @@ def get_callbacks(
             mode=mode,
         ))
 
-    if config.get('use_tensorboard', True):
-        callbacks.append(TensorBoardCallback(log_dir))
+    # Trainer owns the single TensorBoard writer.
 
     callbacks.append(CSVLogger(os.path.join(log_dir, 'metrics.csv')))
 
-    callbacks.append(ProgressCallback())
 
     return callbacks

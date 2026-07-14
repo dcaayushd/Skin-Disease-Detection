@@ -6,7 +6,7 @@ import argparse
 import random
 import numpy as np
 import yaml
-from pathlib import Path
+from collections import Counter
 
 import torch
 import torch.nn as nn
@@ -14,8 +14,8 @@ import torch.nn as nn
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from src.data.loader import create_data_loaders
-from src.models.custom_cnn import get_custom_model
-from src.models.transfer_learning import get_transfer_model
+from src.models.runtime import build_model, resolve_device
+from src.data.transforms import IMAGENET_MEAN, IMAGENET_STD
 from src.training.optimizer import get_optimizer
 from src.training.scheduler import get_scheduler
 from src.training.trainer import Trainer
@@ -42,54 +42,59 @@ def load_config(config_path: str) -> dict:
 
 def create_model(config: dict, device: str):
     """Create model based on config."""
-    model_type = config['model']['architecture'].lower()
-
-    if model_type in ['resnet18', 'resnet34', 'resnet50', 'resnet101',
-                      'efficientnet_b0', 'densenet121', 'vgg16',
-                      'mobilenet_v3_large']:
-        model = get_transfer_model(
-            architecture=model_type,
-            num_classes=config['data']['num_classes'],
-            pretrained=config['model'].get('pretrained', True),
-            dropout=config['model'].get('dropout', 0.5)
-        )
-    else:
-        model = get_custom_model(
-            architecture=model_type,
-            num_classes=config['data']['num_classes'],
-            dropout=config['model'].get('dropout', 0.5)
-        )
-
-    model.architecture = model_type
-    model.class_names = config['data']['classes']
-    model.image_size = tuple(config['data']['image_size'])
+    data = config['data']
+    settings = config['model']
+    if (
+        len(set(data['classes'])) != data['num_classes']
+        or len(data['classes']) != data['num_classes']
+    ):
+        raise ValueError("Expected one unique class name for each output.")
+    model = build_model(
+        settings['architecture'],
+        data['num_classes'],
+        pretrained=settings.get('pretrained', True),
+        dropout=settings.get('dropout', 0.5),
+    )
+    model.class_names = data['classes']
+    model.image_size = tuple(data['image_size'])
+    model.mean = data.get('mean', IMAGENET_MEAN)
+    model.std = data.get('std', IMAGENET_STD)
+    model.seed = config.get('project', {}).get('seed', 42)
     return model.to(device)
 
 
-def resolve_device(device: str) -> str:
-    """Resolve auto/cuda/mps/cpu device values."""
-    if device in (None, 'auto'):
-        if torch.cuda.is_available():
-            return 'cuda'
-        if getattr(torch.backends, 'mps', None) and torch.backends.mps.is_available():
-            return 'mps'
-        return 'cpu'
-    if device == 'cuda' and not torch.cuda.is_available():
-        print("CUDA not available, using CPU")
-        return 'cpu'
-    if device == 'mps' and not (getattr(torch.backends, 'mps', None) and torch.backends.mps.is_available()):
-        print("MPS not available, using CPU")
-        return 'cpu'
-    return device
+def training_weights(dataset, strategy):
+    """Use only training fold labels. No disk reads or augmentation here."""
+    counts = Counter(label for _, label in dataset.samples)
+    frequencies = torch.tensor(
+        [counts[i] for i in range(len(dataset.class_names))], dtype=torch.float
+    )
+    if (frequencies == 0).any():
+        raise ValueError("Every configured class needs training examples.")
+    if strategy is None or strategy == 'none':
+        return None
+    if strategy == 'sqrt_inverse':
+        weights = frequencies.rsqrt()
+    elif strategy == 'inverse':
+        weights = frequencies.reciprocal()
+    else:
+        weights = torch.as_tensor(strategy, dtype=torch.float)
+        if (
+            weights.shape != frequencies.shape
+            or not torch.isfinite(weights).all()
+            or (weights <= 0).any()
+        ):
+            raise ValueError("Expected a finite positive weight for each class.")
+    return weights / weights.mean()
 
 
 def main(args):
     config = load_config(args.config)
 
-    if args.seed:
-        set_seed(args.seed)
-    else:
-        set_seed(config.get('project', {}).get('seed', 42))
+    if args.seed is not None:
+        config.setdefault('project', {})['seed'] = args.seed
+    seed = config.get('project', {}).get('seed', 42)
+    set_seed(seed)
 
     device = resolve_device(args.device if args.device else config.get('device', 'auto'))
 
@@ -97,14 +102,17 @@ def main(args):
     print(f"Model: {config['model']['architecture']}")
 
     print("Loading data...")
-    train_loader, val_loader, test_loader = create_data_loaders(
+    train_loader, val_loader, _ = create_data_loaders(
         data_dir=args.data_dir if args.data_dir else config['paths']['data_dir'],
         batch_size=config['training']['batch_size'],
         image_size=tuple(config['data']['image_size']),
-        num_workers=config.get('num_workers', 4),
+        num_workers=args.workers if args.workers is not None else config.get('num_workers', 0),
         augmentation_config=config.get('augmentation'),
         class_names=config['data']['classes'],
-        seed=config.get('project', {}).get('seed', 42),
+        seed=seed,
+        persistent_workers=True,
+        mean=config['data'].get('mean', IMAGENET_MEAN),
+        std=config['data'].get('std', IMAGENET_STD),
     )
 
     print(f"Train samples: {len(train_loader.dataset)}")
@@ -115,31 +123,32 @@ def main(args):
     print(f"Parameters: {model.get_num_parameters():,}")
 
     print("Setting up training...")
-    class_weights = config.get('class_weights')
-    if class_weights is not None:
-        class_weights = torch.tensor(class_weights, dtype=torch.float32, device=device)
-    criterion = nn.CrossEntropyLoss(weight=class_weights)
-
+    settings = config['training']
+    weights = training_weights(
+        train_loader.dataset, config.get('class_weights', settings.get('class_weights'))
+    )
+    criterion = nn.CrossEntropyLoss(weight=weights).to(device)
     optimizer = get_optimizer(
         model=model,
-        optimizer_name=config['training']['optimizer'],
-        learning_rate=config['training']['learning_rate'],
-        weight_decay=config['training'].get('weight_decay', 0.0001)
+        optimizer_name=settings['optimizer'],
+        learning_rate=settings['learning_rate'],
+        weight_decay=settings.get('weight_decay', 0.0001),
+        head_lr_multiplier=settings.get('head_lr_multiplier', 1.0),
     )
 
-    scheduler = get_scheduler(
-        optimizer=optimizer,
-        scheduler_name=config['training'].get('scheduler', {}).get('name', 'reduce_on_plateau'),
-        **config['training'].get('scheduler', {})
-    )
+    scheduler_options = dict(settings.get('scheduler', {}))
+    scheduler_name = scheduler_options.pop('name', 'reduce_on_plateau')
+    if scheduler_name.lower() == 'onecycle':
+        scheduler_options.setdefault('total_steps', settings['epochs'] * len(train_loader))
+    scheduler = get_scheduler(optimizer, scheduler_name, **scheduler_options)
 
     log_dir = args.log_dir if args.log_dir else config['paths']['log_dir']
-    checkpoint_dir = args.checkpoint_dir if args.checkpoint_dir else 'models/checkpoints'
+    checkpoint_dir = args.checkpoint_dir or os.path.join(
+        config['paths'].get('model_dir', 'models'), 'checkpoints'
+    )
 
     callbacks = get_callbacks(
-        config=config['training'],
-        log_dir=log_dir,
-        checkpoint_dir=checkpoint_dir
+        config=config['training'], log_dir=log_dir, checkpoint_dir=checkpoint_dir
     )
 
     trainer = Trainer(
@@ -153,35 +162,41 @@ def main(args):
         callbacks=callbacks,
         log_dir=log_dir,
         checkpoint_dir=checkpoint_dir,
-        use_tensorboard=config['training'].get('use_tensorboard', True)
+        use_tensorboard=config['training'].get('use_tensorboard', True),
     )
 
     print(f"\nTraining for {config['training']['epochs']} epochs...")
-    history = trainer.train(
+    trainer.train(
         epochs=config['training']['epochs'],
-        gradient_clip=config['training'].get('gradient_clip_norm')
+        gradient_clip=config['training'].get('gradient_clip_norm'),
     )
 
     print("\nTraining completed!")
-    print(f"Best validation accuracy: {trainer.best_val_acc:.2f}%")
+    print(f"Best validation macro F1: {trainer.best_f1:.4f} (accuracy {trainer.best_val_acc:.2f}%)")
     print(f"Model saved to: {checkpoint_dir}/best_model.pth")
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description='Train Skin Disease Detection Model')
 
-    parser.add_argument('--config', type=str, default='configs/default.yaml',
-                        help='Path to config file')
-    parser.add_argument('--data_dir', type=str, default=None,
-                        help='Data directory (overrides config)')
-    parser.add_argument('--log_dir', type=str, default=None,
-                        help='Log directory (overrides config)')
-    parser.add_argument('--checkpoint_dir', type=str, default=None,
-                        help='Checkpoint directory')
-    parser.add_argument('--device', type=str, default=None,
-                        help='Device (cuda/cpu)')
-    parser.add_argument('--seed', type=int, default=None,
-                        help='Random seed')
+    parser.add_argument(
+        '--config', type=str, default='configs/default.yaml', help='Path to config file'
+    )
+    parser.add_argument(
+        '--data_dir', type=str, default=None, help='Data directory (overrides config)'
+    )
+    parser.add_argument(
+        '--log_dir', type=str, default=None, help='Log directory (overrides config)'
+    )
+    parser.add_argument('--checkpoint_dir', type=str, default=None, help='Checkpoint directory')
+    parser.add_argument(
+        '--workers',
+        type=int,
+        default=None,
+        help='Data loading workers, zero for in-process loading',
+    )
+    parser.add_argument('--device', type=str, default=None, help='Device (cuda/cpu)')
+    parser.add_argument('--seed', type=int, default=None, help='Random seed')
 
     args = parser.parse_args()
     main(args)

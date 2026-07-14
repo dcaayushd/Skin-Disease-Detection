@@ -1,132 +1,28 @@
-# Architecture Documentation
+# System architecture
 
-## Project Overview
+## Data and training
 
-This project implements a deep learning system for skin disease detection from dermatoscopic images. The architecture follows a modular design with separate components for data processing, model definition, training, evaluation, and inference.
+1. `scripts/prepare_data.py` builds split folders, `manifest.csv` and `class_to_idx.json`. `scripts/audit_data.py` checks identity and byte-level overlap independently of the ML stack.
+2. `src/data/loader.py` verifies prepared manifests and creates seeded PyTorch loaders. Unsplit class folders support an image-level fallback. For correlated views use grouped preparation.
+3. `src/models/runtime.py` builds registered transfer models or custom CNNs. A checkpoint supplies the authoritative architecture, label order, normalization, size and temperature. Loading never requests pretrained weights.
+4. `scripts/train.py` computes loss weights from training labels without decoding the images. With the default AdamW setup, the backbone learning rate is 0.00015 and the replacement head starts at five times that rate.
+5. `src/training/trainer.py` accumulates weighted loss by target weight mass. Validation uses ordinary per-image negative log likelihood and computes macro F1 from a full-fold confusion matrix. The best checkpoint follows macro F1 even when accuracy moves the other way. Early stopping monitors the same metric by default. Plateau scheduling monitors unweighted validation loss.
+6. The trainer atomically replaces `last.pth` and `best_model.pth`. Checkpoints include optimizer and scheduler state, metrics, epoch, seed and preprocessing. Training logs go to CSV, JSON and an optional TensorBoard writer.
 
-## System Architecture
+## Evaluation
 
-```
-┌─────────────────────────────────────────────────────────────┐
-│                     Skin Disease Detection                    │
-├─────────────────────────────────────────────────────────────┤
-│                                                              │
-│  ┌──────────────┐    ┌──────────────┐    ┌──────────────┐  │
-│  │ Data Pipeline │ -> │ Models       │ -> │ Training     │  │
-│  └──────────────┘    └──────────────┘    └──────────────┘  │
-│         │                   │                   │             │
-│         v                   v                   v             │
-│  ┌──────────────┐    ┌──────────────┐    ┌──────────────┐  │
-│  │ Evaluation   │ <- │ Inference    │ <- │ API / Demo   │  │
-│  └──────────────┘    └──────────────┘    └──────────────┘  │
-│                                                              │
-└─────────────────────────────────────────────────────────────┘
-```
+`scripts/evaluate.py` accepts a trained model. When calibration is requested, `src/evaluation/calibration.py` minimizes validation negative log likelihood over a positive scalar temperature. A candidate is accepted only when it improves validation loss. The rank of logits is unchanged.
 
-## Component Details
+Test results include fixed-order confusion matrices, per-class counts, one-vs-rest scores, macro and weighted metrics, Brier score, negative log likelihood and 15-bin expected calibration error. AUC is unavailable when a class lacks positives or negatives. The report omits aggregate AUC where its full set of class scores is unavailable.
 
-### 1. Data Pipeline (`src/data/`)
+With complete group IDs, the evaluator also samples whole groups with replacement for 1,000 bootstrap replicates. It reports the 2.5th and 97.5th percentiles for image-level accuracy, macro F1 and class recall. These intervals describe test sampling for a fixed model. They do not include training variability or external dataset shift.
 
-**Components:**
-- `dataset.py`: Custom dataset classes for HAM10000, ISIC, and custom datasets
-- `transforms.py`: Data augmentation and preprocessing
-- `loader.py`: DataLoader utilities with stratified splitting
+## Inference
 
-**Supported Classes:**
-1. melanoma
-2. melanocytic_nevus
-3. basal_cell_carcinoma
-4. actinic_keratosis
-5. benign_keratosis
-6. dermatofibroma
-7. vascular_lesion
+`src/inference/predictor.py` provides one score calculation for files, PIL images and tensors. It divides logits by the saved temperature before softmax. Directory and multipart batch paths preprocess valid files, stack bounded batches and associate results with the original input order.
 
-### 2. Models (`src/models/`)
+`src/models/attribution.py` calculates Grad-CAM for the top logit using a temporary spatial-layer hook and `torch.autograd.grad`. The predictor serializes forwards on the shared instance while hooks are active. The UI interpolates the returned grid to the image bounds. A zero map is shown as unavailable.
 
-**Custom CNN:**
-```
-Input (224x224x3)
-    │
-    ▼
-Conv2D(3→32) → BN → ReLU → MaxPool
-    │
-    ▼
-Conv2D(32→64) → BN → ReLU → MaxPool
-    │
-    ▼
-Conv2D(64→128) → BN → ReLU → MaxPool
-    │
-    ▼
-Conv2D(128→256) → BN → ReLU → MaxPool
-    │
-    ▼
-Global Average Pooling
-    │
-    ▼
-Dropout(0.5) → Dense(256) → ReLU → Dropout(0.3) → Dense(7 logits)
-```
+`src/inference/api.py` owns the model for each application lifespan. Synchronous routes run outside the async event loop. Thresholds are request-local. The service returns a generic inference error without exposing stack traces or local model paths.
 
-**Transfer Learning Models:**
-- ResNet (18, 34, 50, 101, 152)
-- EfficientNet (B0-B5)
-- DenseNet (121, 169, 201)
-- VGG (11, 13, 16, 19)
-- MobileNetV3
-
-**Ensemble:**
-- Voting Ensemble
-- Weighted Average Ensemble
-- Stacking Ensemble
-
-### 3. Training (`src/training/`)
-
-**Features:**
-- Gradient clipping
-- Learning rate scheduling (8+ strategies)
-- Early stopping
-- Model checkpointing
-- TensorBoard logging
-
-### 4. Evaluation (`src/evaluation/`)
-
-**Metrics:**
-- Accuracy, Precision, Recall, F1 Score
-- AUC-ROC, Cohen's Kappa
-- Per-class metrics
-- Healthcare metrics (Sensitivity, Specificity, PPV, NPV)
-
-**Visualizations:**
-- Confusion matrix
-- ROC curves
-- Precision-Recall curves
-- Grad-CAM activation maps
-
-### 5. Inference (`src/inference/`)
-
-**Interfaces:**
-- Python API (SkinDiseasePredictor)
-- REST API (FastAPI)
-- Gradio Demo
-
-## Configuration
-
-The active configuration lives in `configs/default.yaml`. It controls dataset paths, class order, model architecture, optimizer, scheduler, augmentation, and device selection.
-
-## Usage Flow
-
-1. **Prepare Data**: `python scripts/prepare_data.py --source /path/to/dataset --output data/processed`
-2. **Train**: `scripts/train.py --config configs/default.yaml`
-3. **Evaluate**: `scripts/evaluate.py --model models/checkpoints/best_model.pth`
-4. **Predict**: `scripts/predict.py --model models/checkpoints/best_model.pth --image photo.jpg`
-5. **API**: `uvicorn src.inference.api:app --port 8000`
-6. **Demo**: `python scripts/predict.py --model models/checkpoints/best_model.pth --demo`
-7. **Export**: `python scripts/export_model.py --model models/checkpoints/best_model.pth --output models/exports/model.ts`
-
-## Dependencies
-
-- PyTorch >= 2.0.0
-- scikit-learn
-- FastAPI
-- Gradio
-- OpenCV
-- Matplotlib/Seaborn
+The static client under `src/inference/web/` uses the same API, keeps session history in memory, cancels obsolete requests and revokes object URLs when entries are discarded. The local demo enables seven explicitly named HAM10000 examples when available. No image directory is mounted as a static asset.

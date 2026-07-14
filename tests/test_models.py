@@ -8,10 +8,10 @@ import torch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from src.models.base import BaseModel, count_parameters, model_size_mb
+from src.models.base import count_parameters, model_size_mb
 from src.models.custom_cnn import CustomCNN, DeepSkinCNN, LightweightCNN, get_custom_model
 from src.models.transfer_learning import get_transfer_model, MODEL_REGISTRY
-from src.models.ensemble import EnsembleModel, MetaLearnerEnsemble, StackingEnsemble
+from src.models.ensemble import EnsembleModel, StackingEnsemble
 
 
 class TestBaseModel(unittest.TestCase):

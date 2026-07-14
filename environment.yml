@@ -10,7 +10,7 @@ dependencies:
   - numpy
   - pandas
   - pillow
-  - opencv
+  - scipy
   - scikit-learn
   - matplotlib
   - seaborn
@@ -19,7 +19,7 @@ dependencies:
   - tensorboard
   - fastapi
   - uvicorn
-  - requests
+  - httpx
   - pip:
       - gradio>=3.30.0
       - python-multipart>=0.0.6
