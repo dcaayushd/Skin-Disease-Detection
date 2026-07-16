@@ -11,6 +11,7 @@ import numpy as np
 from tqdm import tqdm
 
 from .metrics import MetricsCalculator
+from ..models.views import DEFAULT_THRESHOLD, score_views, view_logits
 
 
 class ModelEvaluator:
@@ -46,14 +47,18 @@ class ModelEvaluator:
         all_preds = []
         all_labels = []
         all_probs = []
+        low_scores, disagreements = [], []
 
         with torch.no_grad():
             for inputs, labels in tqdm(data_loader, desc='Evaluating'):
                 inputs = inputs.to(self.device)
 
-                outputs = self.model(inputs)
-                probs = torch.softmax(outputs / getattr(self.model, "temperature", 1.0), dim=1)
-                _, preds = torch.max(outputs, 1)
+                probs, _, low, disagreement = score_views(
+                    view_logits(self.model, inputs), getattr(self.model, "temperature", 1.0)
+                )
+                preds = probs.argmax(1)
+                low_scores.extend(low.tolist())
+                disagreements.extend(disagreement.tolist())
 
                 all_preds.extend(preds.cpu().numpy())
                 all_labels.extend(labels.numpy())
@@ -66,8 +71,20 @@ class ModelEvaluator:
         metrics = self.metrics_calc.calculate(y_true, y_pred, y_proba)
         per_class = self.metrics_calc.calculate_per_class(y_true, y_pred, y_proba)
         confusion = self.metrics_calc.get_confusion_matrix(y_true, y_pred)
+        flagged = np.logical_or(low_scores, disagreements)
+        errors = y_pred != y_true
+        for index, name in enumerate(self.class_names):
+            per_class[name]['unflagged_errors'] = int(((y_true == index) & errors & ~flagged).sum())
 
         results = {
+            'review': {
+                'threshold': DEFAULT_THRESHOLD,
+                'low_score': sum(low_scores),
+                'disagreement': sum(disagreements),
+                'flagged': int(flagged.sum()),
+                'flagged_errors': int((flagged & errors).sum()),
+                'unflagged_errors': int((~flagged & errors).sum()),
+            },
             'metrics': metrics,
             'classes': list(self.class_names),
             'temperature': getattr(self.model, 'temperature', 1.0),
@@ -79,6 +96,7 @@ class ModelEvaluator:
             results['predictions'] = y_pred.tolist()
             results['probabilities'] = y_proba.tolist()
             results['labels'] = y_true.tolist()
+            results['flagged'] = flagged.tolist()
 
         return results
 
@@ -196,8 +214,9 @@ class ModelEvaluator:
             for idx, (inputs, labels) in enumerate(data_loader):
                 inputs = inputs.to(self.device)
 
-                outputs = self.model(inputs)
-                probs = torch.softmax(outputs / getattr(self.model, "temperature", 1.0), dim=1)
+                probs, *_ = score_views(
+                    view_logits(self.model, inputs), getattr(self.model, "temperature", 1.0)
+                )
                 confidences, preds = torch.max(probs, 1)
 
                 for i in range(len(labels)):

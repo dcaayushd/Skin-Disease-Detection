@@ -13,6 +13,7 @@ from fastapi.staticfiles import StaticFiles
 from PIL import Image, ImageOps
 
 from .. import __version__
+from ..models.views import DEFAULT_THRESHOLD
 from .predictor import SkinDiseasePredictor
 
 WEB = Path(__file__).with_name("web")
@@ -142,7 +143,7 @@ def get_model_info(predictor=Depends(get_predictor)):
 @router.post("/predict")
 def predict(
     file: UploadFile = File(...),
-    threshold: float = Query(0.5, ge=0, le=1),
+    threshold: float = Query(DEFAULT_THRESHOLD, ge=0, le=1),
     explain: bool = False,
     predictor=Depends(get_predictor),
 ):
@@ -154,7 +155,7 @@ def predict(
 @router.post("/predict_batch")
 def predict_batch(
     files: list[UploadFile] = File(...),
-    threshold: float = Query(0.5, ge=0, le=1),
+    threshold: float = Query(DEFAULT_THRESHOLD, ge=0, le=1),
     predictor=Depends(get_predictor),
 ):
     if len(files) > 50:

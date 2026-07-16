@@ -9,7 +9,8 @@ from PIL import Image, ImageOps
 
 from ..data.dataset import SkinDiseaseDataset
 from ..data.transforms import get_transforms
-from ..models.attribution import grad_cam
+from ..models.attribution import explain_views
+from ..models.views import DEFAULT_THRESHOLD, score_views, view_logits
 from ..models.runtime import load_checkpoint, resolve_device
 
 
@@ -29,7 +30,7 @@ class SkinDiseasePredictor:
         model_type="resnet50",
         num_classes=7,
         image_size=(224, 224),
-        threshold=0.5,
+        threshold=DEFAULT_THRESHOLD,
         class_names=None,
         *,
         config=None,
@@ -72,8 +73,8 @@ class SkinDiseasePredictor:
         if not explain:
             return self.predict_from_tensor(tensor, threshold=threshold)
         with self._lock:
-            logits, cam = grad_cam(self.model, tensor.unsqueeze(0).to(self.device))
-        result = self._scores(logits, threshold)[0]
+            views, cam = explain_views(self.model, tensor.unsqueeze(0).to(self.device))
+        result = self._scores(views, threshold)[0]
         result["heatmap"] = (cam * 255).round().byte().tolist() if cam.max() > 0 else None
         return result
 
@@ -90,18 +91,21 @@ class SkinDiseasePredictor:
             raise ValueError("Expected a nonempty N x 3 x H x W tensor.")
         # The same model can also have temporary Grad-CAM hooks.
         with self._lock:
-            logits = self.model(tensors.to(self.device))
-        return self._scores(logits, threshold)
+            views = view_logits(self.model, tensors.to(self.device))
+        return self._scores(views, threshold)
 
-    def _scores(self, logits, threshold):
+    def _scores(self, views, threshold):
         cutoff = self.threshold if threshold is None else _threshold(threshold)
-        probabilities = (logits / self.model.temperature).softmax(dim=1).cpu()
-        if not torch.isfinite(probabilities).all():
-            raise ValueError("The model produced non-finite scores.")
+        probabilities, votes, low, disagreement = score_views(views, self.model.temperature, cutoff)
         results = []
-        for row in probabilities:
+        for i, row in enumerate(probabilities):
             index = int(row.argmax())
             score = float(row[index])
+            reasons = []
+            if low[i]:
+                reasons.append("low_score")
+            if disagreement[i]:
+                reasons.append("view_disagreement")
             results.append(
                 {
                     "class": self.class_names[index],
@@ -110,7 +114,9 @@ class SkinDiseasePredictor:
                     "probability": score,
                     "probabilities": dict(zip(self.class_names, row.tolist())),
                     "threshold": cutoff,
-                    "threshold_met": score >= cutoff,
+                    "threshold_met": not bool(low[i]),
+                    "view_predictions": [self.class_names[v] for v in votes[i].tolist()],
+                    "review_reasons": reasons,
                 }
             )
         return results
@@ -145,9 +151,10 @@ class SkinDiseasePredictor:
             "image_size": self.image_size,
             "parameters": model.get_num_parameters(),
             "temperature": model.temperature,
+            "tta": model.tta,
             "calibration": model.calibration,
             "evaluation": model.evaluation,
-            "epoch": model.epoch + 1 if model.epoch is not None else None,
+            "epoch": model.initial_epoch + model.epoch + 1 if model.epoch is not None else None,
             "val_f1_macro": model.val_f1_macro,
         }
 

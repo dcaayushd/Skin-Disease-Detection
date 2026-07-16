@@ -4,6 +4,7 @@ import os
 import sys
 import argparse
 import random
+from pathlib import Path
 import numpy as np
 import yaml
 from collections import Counter
@@ -40,7 +41,7 @@ def load_config(config_path: str) -> dict:
         return yaml.safe_load(f)
 
 
-def create_model(config: dict, device: str):
+def create_model(config: dict, device: str, init_from=None):
     """Create model based on config."""
     data = config['data']
     settings = config['model']
@@ -52,7 +53,7 @@ def create_model(config: dict, device: str):
     model = build_model(
         settings['architecture'],
         data['num_classes'],
-        pretrained=settings.get('pretrained', True),
+        pretrained=init_from is None and settings.get('pretrained', True),
         dropout=settings.get('dropout', 0.5),
     )
     model.class_names = data['classes']
@@ -60,6 +61,14 @@ def create_model(config: dict, device: str):
     model.mean = data.get('mean', IMAGENET_MEAN)
     model.std = data.get('std', IMAGENET_STD)
     model.seed = config.get('project', {}).get('seed', 42)
+    if init_from is not None:
+        checkpoint = torch.load(init_from, map_location="cpu", weights_only=True)
+        for field in ("architecture", "class_names", "mean", "std"):
+            if checkpoint.get(field) != getattr(model, field):
+                raise ValueError(f"Cannot fine-tune with a different {field}.")
+        # Start a fresh optimizer, schedule and calibration for this training stage.
+        model.load_state_dict(checkpoint["model_state_dict"])
+        model.initial_epoch = (checkpoint.get("initial_epoch") or 0) + checkpoint["epoch"] + 1
     return model.to(device)
 
 
@@ -90,6 +99,13 @@ def training_weights(dataset, strategy):
 
 def main(args):
     config = load_config(args.config)
+    init_from = getattr(args, "init_from", None) or config["training"].get("init_from")
+    log_dir = args.log_dir or config['paths']['log_dir']
+    checkpoint_dir = args.checkpoint_dir or os.path.join(
+        config['paths'].get('model_dir', 'models'), 'checkpoints'
+    )
+    if init_from and Path(init_from).resolve().parent == Path(checkpoint_dir).resolve():
+        raise ValueError("Choose a separate --checkpoint_dir for fine-tuning.")
 
     if args.seed is not None:
         config.setdefault('project', {})['seed'] = args.seed
@@ -119,7 +135,7 @@ def main(args):
     print(f"Val samples: {len(val_loader.dataset)}")
 
     print("Creating model...")
-    model = create_model(config, device)
+    model = create_model(config, device, init_from)
     print(f"Parameters: {model.get_num_parameters():,}")
 
     print("Setting up training...")
@@ -141,11 +157,6 @@ def main(args):
     if scheduler_name.lower() == 'onecycle':
         scheduler_options.setdefault('total_steps', settings['epochs'] * len(train_loader))
     scheduler = get_scheduler(optimizer, scheduler_name, **scheduler_options)
-
-    log_dir = args.log_dir if args.log_dir else config['paths']['log_dir']
-    checkpoint_dir = args.checkpoint_dir or os.path.join(
-        config['paths'].get('model_dir', 'models'), 'checkpoints'
-    )
 
     callbacks = get_callbacks(
         config=config['training'], log_dir=log_dir, checkpoint_dir=checkpoint_dir
@@ -189,6 +200,7 @@ if __name__ == '__main__':
         '--log_dir', type=str, default=None, help='Log directory (overrides config)'
     )
     parser.add_argument('--checkpoint_dir', type=str, default=None, help='Checkpoint directory')
+    parser.add_argument('--init-from', help='Fine-tune saved weights with a fresh optimizer')
     parser.add_argument(
         '--workers',
         type=int,

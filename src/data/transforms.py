@@ -60,6 +60,15 @@ def get_train_transforms(
         transforms.Resize(image_size),
     ]
 
+    min_area = config.get('min_crop_area', 1.0)
+    if not 0 < min_area <= 1:
+        raise ValueError("min_crop_area must be in (0, 1].")
+    if min_area < 1:
+        ratio = image_size[1] / image_size[0]
+        transform_list.append(
+            transforms.RandomResizedCrop(image_size, scale=(min_area, 1.0), ratio=(ratio, ratio))
+        )
+
     if config.get('horizontal_flip', False):
         transform_list.append(transforms.RandomHorizontalFlip(p=0.5))
 

@@ -4,6 +4,9 @@ import numpy as np
 import torch
 from scipy.optimize import minimize_scalar
 from scipy.special import logsumexp
+from sklearn.metrics import f1_score
+
+from ..models.views import view_logits
 
 
 def fit_temperature(logits, labels):
@@ -32,8 +35,23 @@ def calibrate(model, val_loader, device):
     model.eval()
     logits, targets = [], []
     for images, labels in val_loader:
-        logits.append(model(images.to(device)).cpu())
+        logits.append(view_logits(model, images.to(device)).cpu())
         targets.append(labels)
-    model.calibration = fit_temperature(torch.cat(logits).numpy(), torch.cat(targets).numpy())
+    views = torch.cat(logits, dim=1).numpy()
+    labels = torch.cat(targets).numpy()
+    scores = views.mean(axis=0)
+    model.calibration = fit_temperature(scores, labels)
+    if len(views) > 1:
+        model.calibration["single_nll_after"] = fit_temperature(views[0], labels)["nll_after"]
+    for key, raw in [("single_f1_macro", views[0]), ("f1_macro", scores)]:
+        model.calibration[key] = float(
+            f1_score(
+                labels,
+                raw.argmax(axis=1),
+                average="macro",
+                labels=range(raw.shape[1]),
+                zero_division=0,
+            )
+        )
     model.temperature = model.calibration["temperature"]
     return model.calibration

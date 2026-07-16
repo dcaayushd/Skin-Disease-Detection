@@ -22,6 +22,9 @@ def predict_image(predictor, image):
 
     output = f"**Prediction:** {class_name}\n\n"
     output += f"**Confidence:** {confidence:.2%}\n\n"
+    if result['review_reasons']:
+        reasons = ", ".join(reason.replace("_", " ") for reason in result['review_reasons'])
+        output += f"**Review flags:** {reasons}\n\n"
     output += "**All Probabilities:**\n"
 
     for cls, prob in sorted_probs:
@@ -84,6 +87,8 @@ def main(args):
             result = predictor.predict(args.image)
             print(f"\nPrediction: {result['class']}")
             print(f"Confidence: {result['confidence']:.2%}")
+            if result['review_reasons']:
+                print("Review flags:", ", ".join(result['review_reasons']))
             print("\nAll probabilities:")
             for cls, prob in sorted(
                 result['probabilities'].items(), key=lambda x: x[1], reverse=True
@@ -101,7 +106,9 @@ def main(args):
                 if 'error' in result:
                     print(f"  {filename}: ERROR - {result['error']}")
                 else:
-                    print(f"  {filename}: {result['class']} ({result['confidence']:.2%})")
+                    flags = ", ".join(result["review_reasons"])
+                    suffix = f" [review: {flags}]" if flags else ""
+                    print(f"  {filename}: {result['class']} ({result['confidence']:.2%}){suffix}")
 
 
 if __name__ == '__main__':

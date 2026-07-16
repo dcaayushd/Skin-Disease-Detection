@@ -1,24 +1,6 @@
-"use strict";
+import { $, element, icon, formatName, formatScore, checkFile, download, onDrop } from "./ui.js";
+import { setupBatch } from "./batch.js";
 
-const $ = (id) => document.getElementById(id);
-const element = (tag, text) => {
-  const el = document.createElement(tag);
-  if (text !== undefined) el.textContent = text;
-  return el;
-};
-const icon = (name) => {
-  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
-  const use = document.createElementNS(svg.namespaceURI, "use");
-  use.setAttribute("href", "/assets/icons.svg#" + name);
-  svg.append(use);
-  return svg;
-};
-const formatName = (key) => key.charAt(0).toUpperCase() + key.slice(1).replaceAll("_", " ");
-const formatScore = (score) => {
-  if (score > 0 && score < 0.001) return "<0.1%";
-  if (score > 0.999 && score < 1) return ">99.9%";
-  return (score * 100).toFixed(1) + "%";
-};
 const viewer = $("stage"),
   image = $("photo"),
   surface = $("canvas");
@@ -34,7 +16,7 @@ let zoom = 1,
   drag;
 
 function route() {
-  const sections = ["analysis", "history", "model"];
+  const sections = ["analysis", "batch", "history", "model"];
   const page = sections.find((name) => location.hash === "#" + name) || "analysis";
   for (const name of sections) $(name).hidden = page !== name;
   for (const link of document.querySelectorAll("nav a")) {
@@ -134,8 +116,24 @@ function showScores(entry) {
         formatName(entry.reference),
     );
   }
-  $("caution").hidden = result.threshold_met;
-  $("caution").textContent = "Low confidence. No class reached the 50% review threshold.";
+  const votes = result.view_predictions || [];
+  const agreement = votes.filter((label) => label === result.class).length;
+  $("views").hidden = votes.length < 2;
+  if (!$("views").hidden) {
+    $("views").open = false;
+    $("views").querySelector("summary").textContent =
+      agreement + " of " + votes.length + " views match the top prediction";
+    const dl = $("views").querySelector("dl");
+    dl.replaceChildren();
+    const labels = ["Original", "Horizontal flip", "Vertical flip", "Both flips"];
+    votes.forEach((label, i) => dl.append(element("dt", labels[i]), element("dd", formatName(label))));
+  }
+  const warnings = [];
+  if (!result.threshold_met) warnings.push("Top score below " + formatScore(result.threshold) + ".");
+  if (result.review_reasons?.includes("view_disagreement"))
+    warnings.push("Flipping the image changed the leading class.");
+  $("caution").hidden = !warnings.length;
+  $("caution").textContent = warnings.join(" ");
   $("download").disabled = false;
   $("heatmap").disabled = !result.heatmap;
   if (result.heatmap) drawHeatmap(result.heatmap, entry.width, entry.height);
@@ -183,9 +181,7 @@ async function analyze(file, sampleName) {
       file = await response.blob();
     }
     if (signal.aborted) return;
-    if (file.size > 10 * 1024 * 1024) throw Error("Choose a file up to 10 MiB.");
-    if (!["image/jpeg", "image/png", "image/webp"].includes(file.type))
-      throw Error("Choose a JPEG, PNG or WebP file.");
+    checkFile(file);
     const preview = new Image();
     url = URL.createObjectURL(file);
     preview.src = url;
@@ -229,22 +225,20 @@ async function analyze(file, sampleName) {
 }
 
 $("upload").onclick = $("browse").onclick = () => $("file").click();
+let startBatch;
+function handleFiles(files) {
+  if (files.length === 1) analyze(files[0]);
+  if (files.length > 1) {
+    if (!startBatch) return notify("Batch review requires a loaded model.");
+    location.hash = "batch";
+    startBatch(files);
+  }
+}
 $("file").onchange = (event) => {
-  const file = event.target.files[0];
+  handleFiles(Array.from(event.target.files));
   event.target.value = "";
-  if (file) analyze(file);
 };
-viewer.ondragover = (e) => {
-  e.preventDefault();
-  viewer.classList.add("dragging");
-};
-viewer.ondragleave = () => viewer.classList.remove("dragging");
-viewer.ondrop = (e) => {
-  e.preventDefault();
-  viewer.classList.remove("dragging");
-  if (e.dataTransfer.files.length === 1) analyze(e.dataTransfer.files[0]);
-  else notify("Drop one image at a time.");
-};
+onDrop(viewer, handleFiles);
 
 function setZoom(next, tx = 0, ty = 0) {
   zoom = Math.min(4, Math.max(1, next));
@@ -303,11 +297,7 @@ $("download").onclick = () => {
     ],
     { type: "application/json" },
   );
-  const link = element("a");
-  link.download = "dermalens-" + current.time.getTime() + ".json";
-  link.href = URL.createObjectURL(file);
-  link.click();
-  setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+  download(file, "json");
 };
 
 function showHistory() {
@@ -343,6 +333,152 @@ $("clear").onclick = () => {
   showHistory();
 };
 
+function comparison(details, evaluation) {
+  const base = evaluation.baseline;
+  if (!base) return;
+  const intervals = evaluation.intervals?.paired_change;
+  const panel = element("details"),
+    scroll = element("div"),
+    table = element("table");
+  panel.id = "comparison";
+  scroll.className = "table-scroll";
+  const descriptor = [
+    base.architecture.replace(/^resnet/, "ResNet-"),
+    base.epoch && "epoch " + base.epoch,
+    base.tta ? "four views" : "single view",
+  ]
+    .filter(Boolean)
+    .join(" · ");
+  panel.append(element("summary", "Compare with baseline · " + descriptor));
+  const header = element("tr");
+  for (const title of [
+    "Metric",
+    "Baseline",
+    "Current",
+    "Change",
+    ...(intervals ? ["95% interval for change"] : []),
+  ])
+    header.append(element("th", title));
+  table.append(header);
+  function metric(label, before, after, interval, percent = true) {
+    const row = element("tr");
+    const value = (x) => (percent ? (100 * x).toFixed(2) + "%" : x.toFixed(3));
+    const change = (x) => (x > 0 ? "+" : "") + (percent ? (100 * x).toFixed(2) : x.toFixed(3));
+    for (const text of [label, value(before), value(after), change(after - before)])
+      row.append(element("td", text));
+    if (intervals) row.append(element("td", interval?.map(change).join(" to ") ?? "—"));
+    table.append(row);
+  }
+  metric("Accuracy", base.metrics.accuracy, evaluation.metrics.accuracy, intervals?.accuracy);
+  metric("Macro F1", base.metrics.f1_macro, evaluation.metrics.f1_macro, intervals?.f1_macro, false);
+  for (const name of model.classes) {
+    if (evaluation.per_class[name].support)
+      metric(
+        formatName(name) + " recall",
+        base.per_class[name].recall,
+        evaluation.per_class[name].recall,
+        intervals?.recall[name],
+      );
+  }
+  scroll.append(table);
+  panel.append(
+    scroll,
+    element(
+      "p",
+      "Accuracy and recall changes are in percentage points." +
+        (intervals
+          ? " Each bootstrap draw used the same groups for both checkpoints. An interval that crosses zero is consistent with either a gain or a loss."
+          : ""),
+    ),
+  );
+  details.append(panel);
+}
+
+function errorBreakdown(details, evaluation) {
+  const matrix = evaluation.confusion_matrix;
+  if (!matrix) return;
+  const panel = element("div"),
+    header = element("div"),
+    selector = element("select"),
+    summary = element("p"),
+    chart = element("div");
+  panel.className = "breakdown";
+  header.className = "section-title";
+  selector.id = "reference-label";
+  selector.setAttribute("aria-label", "Dataset label");
+  chart.setAttribute("aria-live", "polite");
+  for (const name of model.classes) selector.add(new Option(formatName(name), name));
+  header.append(element("h2", "Errors by dataset label"), selector);
+  panel.append(header, summary, chart);
+  function draw() {
+    const index = selector.selectedIndex;
+    const counts = matrix[index];
+    const total = counts.reduce((a, b) => a + b, 0);
+    const misses = total - counts[index];
+    const unflagged = evaluation.per_class[selector.value].unflagged_errors;
+    summary.textContent = total
+      ? counts[index] +
+        " of " +
+        total +
+        " matched the dataset label. " +
+        (misses
+          ? misses +
+            (misses === 1 ? " error" : " errors") +
+            (unflagged === undefined ? "." : " · " + unflagged + " unflagged.")
+          : "No errors in this class.")
+      : "No test images for this class.";
+    chart.replaceChildren();
+    const errors = counts
+      .map((count, i) => ({ count, i }))
+      .filter((x) => x.i !== index && x.count > 0)
+      .sort((a, b) => b.count - a.count);
+    for (const { count, i } of errors) {
+      const line = element("div"),
+        track = element("span"),
+        fill = element("span");
+      line.className = "error-line";
+      track.className = "track";
+      fill.style.width = (count / misses) * 100 + "%";
+      track.append(fill);
+      line.append(
+        element("span", formatName(model.classes[i])),
+        track,
+        element("strong", count),
+        element("span", formatScore(count / misses) + " of errors"),
+      );
+      chart.append(line);
+    }
+  }
+  selector.onchange = draw;
+  draw();
+  details.append(panel);
+  const review = evaluation.review;
+  if (review) {
+    const total = review.flagged_errors + review.unflagged_errors;
+    details.append(
+      element("h3", "Review flags on test images"),
+      element(
+        "p",
+        "At a " +
+          formatScore(review.threshold) +
+          " cutoff, " +
+          review.flagged +
+          " of " +
+          evaluation.samples.toLocaleString() +
+          " images were flagged for low scores" +
+          (model.tta ? " or view disagreement" : "") +
+          ". The flags covered " +
+          review.flagged_errors +
+          " of " +
+          total +
+          " errors. " +
+          review.unflagged_errors +
+          " errors went unflagged.",
+      ),
+    );
+  }
+}
+
 function modelDetails() {
   const details = $("details");
   const name = model.architecture.replace(/^resnet/, "ResNet-").replaceAll("_", " ");
@@ -362,7 +498,7 @@ function modelDetails() {
     ["Input size", model.image_size.join(" × ")],
     ["Parameters", model.parameters.toLocaleString()],
     ["Device", model.device.toUpperCase()],
-    ["Classes", model.num_classes],
+    ["Scoring", model.tta ? "Four views" : "Single view"],
     ["Training epoch", model.epoch || "Unknown"],
   ]);
   const calibration = model.calibration;
@@ -389,9 +525,9 @@ function modelDetails() {
   details.append(element("h3", "Held-out test results"));
   stats([
     ["Test images", evaluation.samples.toLocaleString()],
-    ["Accuracy", formatScore(evaluation.metrics.accuracy)],
+    ["Accuracy", (evaluation.metrics.accuracy * 100).toFixed(2) + "%"],
     ["Macro F1", evaluation.metrics.f1_macro.toFixed(3)],
-    ["Calibration error", formatScore(evaluation.metrics.ece)],
+    ["Calibration error", (evaluation.metrics.ece * 100).toFixed(2) + "%"],
   ]);
   const intervals = evaluation.intervals;
   if (intervals) {
@@ -447,8 +583,10 @@ function modelDetails() {
     table.append(row);
   }
   scroll.append(table);
+  details.append(scroll);
+  comparison(details, evaluation);
+  errorBreakdown(details, evaluation);
   details.append(
-    scroll,
     element("h3", "Limitations"),
     element(
       "p",
@@ -468,10 +606,12 @@ async function init() {
       if (!info.ok) throw Error();
       model = await info.json();
       modelDetails();
+      startBatch = setupBatch(model, health.samples, analyze);
       $("status").textContent = "Model online";
       $("status").classList.add("online");
     } else {
       $("status").textContent = "Model offline";
+      $("batch-empty").textContent = "Load a checkpoint and restart the app to analyze a batch.";
       $("details").textContent =
         "No checkpoint loaded. Train a model, set MODEL_PATH and restart the service.";
     }

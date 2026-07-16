@@ -4,6 +4,7 @@ import csv
 import json
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -177,7 +178,8 @@ def test_sparse_metrics_keep_class_order_and_undefined_aucs():
     json.dumps(stats, allow_nan=False)
 
 
-def test_export_respects_saved_metadata(tmp_path):
+@pytest.mark.parametrize("tta", [False, True])
+def test_export_respects_saved_metadata(tmp_path, tta):
     model = build_model("lightweight", 2)
     path = tmp_path / "model.pth"
     torch.save(
@@ -188,6 +190,7 @@ def test_export_respects_saved_metadata(tmp_path):
             num_classes=2,
             image_size=[48, 32],
             temperature=1.4,
+            tta=tta,
             mean=[0.1] * 3,
             std=[0.5] * 3,
         ),
@@ -207,10 +210,18 @@ def test_export_respects_saved_metadata(tmp_path):
     assert metadata["classes"] == ["b", "a"]
     assert metadata["image_size"] == [48, 32]
     assert metadata["temperature"] == 1.4
+    assert metadata["tta"] is tta
     inputs = torch.rand(2, 3, 48, 32)
-    torch.testing.assert_close(
-        torch.jit.load(str(output))(inputs), load_checkpoint(path, "cpu")(inputs)
-    )
+    source = load_checkpoint(path, "cpu")
+    expected = source(inputs)
+    if tta:
+        expected = (
+            expected
+            + source(inputs.flip((-2,)))
+            + source(inputs.flip((-1,)))
+            + source(inputs.flip((-1, -2)))
+        ) / 4
+    torch.testing.assert_close(torch.jit.load(str(output))(inputs), expected)
 
 
 def test_multi_view_lesions_are_balanced_across_folds(tmp_path):
@@ -256,7 +267,25 @@ def test_cluster_bootstrap_resamples_whole_lesions_and_is_seeded():
     assert intervals["recall"]["z"] is None
 
 
-def test_train_calibrate_and_serve_without_external_weights(tmp_path):
+def test_bootstrap_changes_are_paired_by_lesion():
+    from src.evaluation.metrics import grouped_intervals
+
+    truth, preds = [0, 0, 1, 1], [0, 0, 1, 0]
+    args = (truth, preds, ["a", "a", "b", "c"], ["x", "y", "z"])
+    intervals = grouped_intervals(*args, draws=100, seed=0, baseline=preds)
+    assert intervals["accuracy"][0] < intervals["accuracy"][1]
+    assert intervals["paired_change"]["accuracy"] == [0, 0]
+    assert intervals["paired_change"]["f1_macro"] == [0, 0]
+    assert intervals["paired_change"]["recall"]["z"] is None
+    worse = grouped_intervals(*args, draws=100, seed=0, baseline=truth)
+    assert worse["paired_change"]["accuracy"][0] < 0
+    assert worse["paired_change"]["accuracy"][1] <= 0
+    with pytest.raises(ValueError, match="Baseline"):
+        grouped_intervals(*args, baseline=[0])
+
+
+@pytest.mark.parametrize("tta", [False, True])
+def test_train_calibrate_and_serve_without_external_weights(tmp_path, tta):
     """Exercise the real scripts on a tiny local dataset with two custom labels."""
     from fastapi.testclient import TestClient
     from scripts.evaluate import main as evaluate
@@ -282,6 +311,22 @@ def test_train_calibrate_and_serve_without_external_weights(tmp_path):
     common = dict(config=config_path, device="cpu", data_dir=str(dataset), workers=0)
     train(SimpleNamespace(**common, seed=0, log_dir=tmp_path, checkpoint_dir=tmp_path))
     calibrated = tmp_path / "calibrated.pth"
+    if tta:
+        validation = SimpleNamespace(
+            **common,
+            batch_size=4,
+            model=tmp_path / "best_model.pth",
+            calibrate_to=None,
+            tta=True,
+            validation_only=True,
+            output_dir=tmp_path,
+        )
+        with patch("scripts.evaluate.ModelEvaluator.evaluate", side_effect=AssertionError):
+            evaluate(validation)
+        assert not (tmp_path / "evaluation_results.json").exists()
+        validation.validation_only = False
+        with pytest.raises(ValueError, match="refit"):
+            evaluate(validation)
     evaluate(
         SimpleNamespace(
             **common,
@@ -289,6 +334,8 @@ def test_train_calibrate_and_serve_without_external_weights(tmp_path):
             model=tmp_path / "best_model.pth",
             output_dir=tmp_path,
             calibrate_to=calibrated,
+            tta=tta,
+            compare_to=tmp_path / "best_model.pth" if tta else None,
             no_plots=True,
         )
     )
@@ -297,24 +344,38 @@ def test_train_calibrate_and_serve_without_external_weights(tmp_path):
         info = client.get("/model_info").json()
         assert info["classes"] == labels
         assert info["evaluation"]["intervals"] == report["intervals"]
+        if tta:
+            assert "paired_change" in report["intervals"]
+            assert not info["evaluation"]["baseline"]["tta"]
+            assert "predictions" not in info["evaluation"]["baseline"]
+        assert info["evaluation"]["confusion_matrix"] == report["confusion_matrix"]
+        assert info["evaluation"]["review"] == report["review"]
+        assert "flagged" not in info["evaluation"]
+        assert info["tta"] is tta
         assert info["calibration"]["samples"] == 4
         response = client.post(
             "/predict", files={"file": ("input.png", samples[0].path.read_bytes())}
         )
         assert response.json()["result"]["class"] in labels
+        assert len(response.json()["result"]["view_predictions"]) == (4 if tta else 1)
 
 
-def test_macos_worker_keeps_tracker_out_of_child_executables(monkeypatch):
+def test_macos_worker_keeps_pipes_out_of_child_executables(monkeypatch, tmp_path):
     import os
-    from multiprocessing import resource_tracker
     from src.data import loader
 
     read_fd, write_fd = os.pipe()
     try:
+        os.set_inheritable(read_fd, True)
         os.set_inheritable(write_fd, True)
-        monkeypatch.setattr(resource_tracker, "getfd", lambda: write_fd)
-        monkeypatch.setattr(loader.sys, "platform", "darwin")
-        loader._init_worker(0)
+        with (tmp_path / "ordinary").open("w") as regular:
+            os.set_inheritable(regular.fileno(), True)
+            fds = ["0", "1", "2", str(read_fd), str(write_fd), str(regular.fileno()), "999999"]
+            monkeypatch.setattr(loader.os, "listdir", lambda path: fds)
+            monkeypatch.setattr(loader.sys, "platform", "darwin")
+            loader._init_worker(0)
+            assert os.get_inheritable(regular.fileno())
+        assert not os.get_inheritable(read_fd)
         assert not os.get_inheritable(write_fd)
         os.write(write_fd, b"x")
         assert os.read(read_fd, 1) == b"x"

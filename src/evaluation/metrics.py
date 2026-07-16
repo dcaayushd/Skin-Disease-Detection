@@ -232,11 +232,13 @@ def calculate_bootstrap_confidence_interval(
     return metric_value, lower, upper
 
 
-def grouped_intervals(y_true, y_pred, groups, class_names, *, seed=42, draws=1000):
+def grouped_intervals(y_true, y_pred, groups, class_names, *, seed=42, draws=1000, baseline=None):
     """Percentile intervals for image-level metrics, resampling entire groups.
 
     Every view of each sampled lesion is included together. These intervals
-    quantify sampling variation for this fixed model, not retraining variance.
+    quantify sampling variation for a fixed model. If provided, baseline
+    predictions must correspond to the same ordered examples. Subtract scores
+    within each bootstrap draw to estimate uncertainty in the paired change.
     """
     y_true = np.asarray(y_true)
     y_pred = np.asarray(y_pred)
@@ -246,32 +248,53 @@ def grouped_intervals(y_true, y_pred, groups, class_names, *, seed=42, draws=100
         raise ValueError("At least two draws and complete group IDs are required.")
     unique, inverse = np.unique(groups, return_inverse=True)
     n = len(class_names)
-    by_group = np.zeros((len(unique), n, n), dtype=np.int64)
-    np.add.at(by_group, (inverse, y_true, y_pred), 1)
 
-    rng = np.random.default_rng(seed)
-    accuracy = np.empty(draws)
-    f1 = np.empty(draws)
-    recall = np.full((draws, n), np.nan)
-    for i in range(draws):
-        sampled = rng.integers(len(unique), size=len(unique))
-        matrix = by_group[sampled].sum(axis=0)
+    def group_counts(predictions):
+        predictions = np.asarray(predictions)
+        if predictions.shape != y_true.shape:
+            raise ValueError("Baseline predictions must match the number of labels.")
+        counts = np.zeros((len(unique), n, n), dtype=np.int64)
+        np.add.at(counts, (inverse, y_true, predictions), 1)
+        return counts
+
+    def scores(matrix):
         tp = matrix.diagonal()
         support = matrix.sum(axis=1)
-        accuracy[i] = tp.sum() / matrix.sum()
-        f1[i] = (2 * tp / np.maximum(1, support + matrix.sum(axis=0))).mean()
-        np.divide(tp, support, where=support > 0, out=recall[i])
+        accuracy = tp.sum() / matrix.sum()
+        f1 = (2 * tp / np.maximum(1, support + matrix.sum(axis=0))).mean()
+        recall = np.divide(tp, support, where=support > 0, out=np.full(n, np.nan))
+        return np.r_[accuracy, f1, recall]
 
-    def limits(values):
-        valid = values[np.isfinite(values)]
+    by_group = group_counts(y_pred)
+    rng = np.random.default_rng(seed)
+    values = np.empty((draws, n + 2))
+    if baseline is not None:
+        reference = group_counts(baseline)
+        changes = np.empty_like(values)
+    for i in range(draws):
+        sampled = rng.integers(len(unique), size=len(unique))
+        values[i] = scores(by_group[sampled].sum(axis=0))
+        if baseline is not None:
+            changes[i] = values[i] - scores(reference[sampled].sum(axis=0))
+
+    def limits(column):
+        valid = column[np.isfinite(column)]
         return np.quantile(valid, [0.025, 0.975]).tolist() if len(valid) else None
 
-    return {
+    def summarize(samples):
+        return {
+            "accuracy": limits(samples[:, 0]),
+            "f1_macro": limits(samples[:, 1]),
+            "recall": {name: limits(samples[:, i + 2]) for i, name in enumerate(class_names)},
+        }
+
+    result = {
         "groups": len(unique),
         "draws": draws,
         "seed": seed,
         "confidence": 0.95,
-        "accuracy": limits(accuracy),
-        "f1_macro": limits(f1),
-        "recall": {name: limits(recall[:, i]) for i, name in enumerate(class_names)},
+        **summarize(values),
     }
+    if baseline is not None:
+        result["paired_change"] = summarize(changes)
+    return result

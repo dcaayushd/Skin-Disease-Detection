@@ -12,6 +12,7 @@ import yaml
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from src.models.runtime import load_checkpoint, resolve_device
+from src.models.views import EnsembleLogits
 
 
 def load_config(config_path: str) -> dict:
@@ -23,7 +24,7 @@ def export_torchscript(model, output_path: Path, image_size: tuple, device: str)
     """Export a traced TorchScript model."""
     model.eval()
     dummy_input = torch.randn(1, 3, image_size[0], image_size[1], device=device)
-    traced = torch.jit.trace(model, dummy_input)
+    traced = torch.jit.trace(EnsembleLogits(model).eval() if model.tta else model, dummy_input)
     traced.save(str(output_path))
 
 
@@ -52,6 +53,7 @@ def main(args) -> None:
         'mean': model.mean,
         'std': model.std,
         'temperature': model.temperature,
+        'tta': model.tta,
         'output': 'logits',
     }
     metadata_path = output_path.with_suffix(output_path.suffix + '.json')

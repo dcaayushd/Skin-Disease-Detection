@@ -4,6 +4,7 @@ import csv
 import json
 import os
 import random
+import stat
 import sys
 from collections import defaultdict
 from typing import Optional, Tuple, List, Sequence, Dict
@@ -19,13 +20,28 @@ from .transforms import IMAGENET_MEAN, IMAGENET_STD, get_transforms
 
 
 def _init_worker(_worker_id: int) -> None:
-    """Keep the macOS torch_shm_manager child from holding Python's tracker open."""
-    if sys.platform == "darwin":
+    """Keep worker shutdown pipes out of the macOS torch_shm_manager process."""
+    if sys.platform != "darwin":
+        return
+    # Spawn passes the resource tracker and worker sentinel pipes to the child.
+    # Keep them open in this worker, but close on exec so joining workers does
+    # not wait for the shared-memory manager to exit (5 seconds per worker).
+    try:
+        descriptors = os.listdir("/dev/fd")
+    except OSError:
         from multiprocessing import resource_tracker
 
-        # Spawned workers inherit the tracker pipe. It must stay usable here,
-        # but inheriting it across exec() deadlocks Python 3.13 at shutdown.
-        os.set_inheritable(resource_tracker.getfd(), False)
+        descriptors = [str(resource_tracker.getfd())]
+    for name in descriptors:
+        if not name.isdecimal() or int(name) <= 2:
+            continue
+        fd = int(name)
+        try:
+            if os.get_inheritable(fd) and stat.S_ISFIFO(os.fstat(fd).st_mode):
+                os.set_inheritable(fd, False)
+        except OSError:
+            # The directory descriptor itself may already have closed.
+            continue
 
 
 def create_data_loaders(

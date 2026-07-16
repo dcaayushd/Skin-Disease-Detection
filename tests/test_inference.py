@@ -167,3 +167,22 @@ def test_sample_allowlist_and_labels(tmp_path, checkpoint, upload):
         assert health["sample_labels"] == {sample: "test_x"}
         assert client.get("/samples/private.jpg").status_code == 404
         assert client.get("/samples/" + sample).status_code == 200
+
+
+def test_four_view_batch_and_explanation_use_the_same_scores(checkpoint, upload):
+    state = torch.load(checkpoint, weights_only=True)
+    torch.save({**state, "tta": True, "initial_epoch": 10}, checkpoint)
+    with TestClient(api.create_app(checkpoint, device="cpu", sample_dir=False)) as client:
+        assert client.get("/model_info").json()["epoch"] == 13
+        result = client.post("/predict?explain=true&threshold=1", files={"file": upload}).json()[
+            "result"
+        ]
+        assert len(result["view_predictions"]) == 4
+        assert "low_score" in result["review_reasons"]
+        assert "heatmap" in result
+        response = client.post("/predict_batch?threshold=1", files=[("files", upload)] * 2)
+        for row in response.json()["results"]:
+            batch = row["result"]
+            assert batch["probabilities"] == pytest.approx(result["probabilities"])
+            assert batch["view_predictions"] == result["view_predictions"]
+            assert batch["review_reasons"] == result["review_reasons"]

@@ -6,7 +6,7 @@
     <title>DermaLens · Image analysis</title>
     <link rel="icon" href="/assets/mark.svg" />
     <link rel="stylesheet" href="/assets/style.css" />
-    <script defer src="/assets/app.js"></script>
+    <script type="module" src="/assets/app.js"></script>
   </head>
   <body>
     <header>
@@ -17,6 +17,9 @@
         <nav aria-label="Workspace">
           <a href="#analysis" aria-current="page"
             ><svg><use href="/assets/icons.svg#scan" /></svg>Analysis</a
+          >
+          <a href="#batch"
+            ><svg><use href="/assets/icons.svg#grid" /></svg>Batch</a
           >
           <a href="#history"
             ><svg><use href="/assets/icons.svg#history" /></svg>History</a
@@ -43,7 +46,7 @@
           <button id="upload" class="primary">
             <svg><use href="/assets/icons.svg#upload" /></svg>Upload image
           </button>
-          <input type="file" id="file" accept="image/jpeg,image/png,image/webp" hidden />
+          <input type="file" id="file" accept="image/jpeg,image/png,image/webp" multiple hidden />
         </div>
         <div id="notice" role="alert" hidden></div>
         <div class="workspace">
@@ -62,7 +65,7 @@
             <div
               id="stage"
               tabindex="0"
-              aria-label="Image viewer. Drop an image here or use plus and minus to zoom."
+              aria-label="Image viewer. Drop one image for analysis or several for batch review. Use plus and minus to zoom."
             >
               <button class="drop" id="browse">
                 <svg><use href="/assets/icons.svg#upload" /></svg>
@@ -125,6 +128,10 @@
                 <div id="ring"><span id="percent"></span></div>
               </div>
               <div id="reference" hidden></div>
+              <details id="views" hidden>
+                <summary></summary>
+                <dl></dl>
+              </details>
               <p id="caution" hidden></p>
               <div class="distribution-title">
                 <h3>Class probabilities</h3>
@@ -138,6 +145,65 @@
               <svg><use href="/assets/icons.svg#download" /></svg>Download report
             </button>
           </section>
+        </div>
+      </section>
+      <section id="batch" hidden>
+        <div class="page-title">
+          <div>
+            <h1>Batch review</h1>
+            <p>Compare up to 50 images. Open a result to inspect the full analysis.</p>
+          </div>
+          <button id="batch-upload" class="primary" disabled>
+            <svg><use href="/assets/icons.svg#upload" /></svg>Choose images
+          </button>
+          <input type="file" id="batch-file" accept="image/jpeg,image/png,image/webp" multiple hidden />
+        </div>
+        <p id="batch-notice" class="limitation" role="alert" hidden></p>
+        <div class="card" id="batch-card">
+          <div id="batch-empty">
+            <button class="drop" id="batch-browse" disabled>
+              <svg><use href="/assets/icons.svg#grid" /></svg>
+              <strong>Drop dermoscopic images here</strong>
+              <span>Browse files</span>
+              <small>JPEG, PNG or WebP · 10 MiB per file</small>
+            </button>
+            <button class="outline" id="batch-samples" hidden>Try sample images</button>
+          </div>
+          <div id="batch-results" hidden>
+            <div class="section-title">
+              <h2>
+                <svg><use href="/assets/icons.svg#grid" /></svg
+                ><span id="batch-status" role="status"></span>
+              </h2>
+              <div class="batch-actions">
+                <button id="batch-clear">Clear batch</button>
+                <button class="outline" id="batch-export">
+                  <svg><use href="/assets/icons.svg#download" /></svg>Export CSV
+                </button>
+              </div>
+            </div>
+            <progress id="batch-progress" aria-label="Images processed" hidden></progress>
+            <div class="batch-toolbar">
+              <div class="switch" id="batch-filter" role="group" aria-label="Filter results">
+                <button data-filter="all" aria-pressed="true">All</button>
+                <button data-filter="flagged" aria-pressed="false">Flagged</button>
+                <button data-filter="failed" aria-pressed="false">Failed</button>
+              </div>
+              <select id="batch-order" aria-label="Sort results">
+                <option value="review">Flagged first</option>
+                <option value="confidence">Lowest score first</option>
+                <option value="original">Upload order</option>
+              </select>
+            </div>
+            <div class="batch-row batch-head" aria-hidden="true">
+              <span>Image</span><span>Top prediction</span><span>Top score</span><span>Review</span>
+            </div>
+            <div id="batch-rows"></div>
+            <p class="batch-note">
+              A review flag marks a low score or disagreement across views. Unflagged predictions can
+              still be wrong. New batches replace this list.
+            </p>
+          </div>
         </div>
       </section>
       <section id="history" hidden>
@@ -176,14 +242,20 @@
       </div>
       <h3>Image input</h3>
       <p>
-        Choose a sample or drop a single dermoscopic image onto the viewer. JPEG, PNG and WebP files up
-        to 10 MiB and 16 megapixels are supported. Only use images you have permission to process.
+        Choose a sample or drop dermoscopic images onto the viewer. JPEG, PNG and WebP files up to 10 MiB
+        and 16 megapixels are supported. Only use images you have permission to process.
       </p>
       <h3>Reading the scores</h3>
       <p>
         The model ranks its known classes for every input, including unrelated images. Scores are
-        relative to those classes. A score below 50% for the leading class triggers a review flag. This
-        is a display threshold only.
+        relative to those classes. A top score below 50% triggers a review flag. Four-view models also
+        flag changes in the leading class when the image is flipped. Agreement cannot establish accuracy.
+      </p>
+      <h3>Batch review</h3>
+      <p>
+        Select up to 50 images. Export CSV saves every row in upload order, including filenames and
+        errors. Opening a result runs the model again with Grad-CAM and adds it to History. Each list has
+        its own clear button.
       </p>
       <h3>Grad-CAM</h3>
       <p>

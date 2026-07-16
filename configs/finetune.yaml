@@ -1,0 +1,67 @@
+# Second training stage using --init-from models/checkpoints/best_model.pth
+
+project:
+  name: "Skin-Disease-Detection"
+  version: "2.0.0"
+  seed: 42
+
+data:
+  image_size: [224, 224]
+  num_classes: 7
+  mean: [0.485, 0.456, 0.406]
+  std: [0.229, 0.224, 0.225]
+
+  classes:
+    - melanoma
+    - melanocytic_nevus
+    - basal_cell_carcinoma
+    - actinic_keratosis
+    - benign_keratosis
+    - dermatofibroma
+    - vascular_lesion
+
+training:
+  init_from: "models/checkpoints/best_model.pth"
+  batch_size: 32
+  epochs: 6
+  learning_rate: 0.00003
+  head_lr_multiplier: 2
+  class_weights: "sqrt_inverse"
+  gradient_clip_norm: 2.0
+  weight_decay: 0.0001
+  optimizer: "AdamW"
+  loss: "CrossEntropyLoss"
+
+  scheduler:
+    name: "cosine"
+    T_max: 6
+    eta_min: 0.000002
+
+  early_stopping:
+    monitor: "val_f1_macro"
+    mode: "max"
+    patience: 6
+    min_delta: 0.001
+
+augmentation:
+  min_crop_area: 0.80
+  horizontal_flip: true
+  vertical_flip: true
+  rotation: 15
+  color_jitter: 0.1
+  random_erasing: 0.05
+
+model:
+  architecture: "resnet18"
+  pretrained: false
+  dropout: 0.3
+
+paths:
+  data_dir: "data/grouped"
+  model_dir: "output/finetune"
+  log_dir: "output/finetune/logs"
+  output_dir: "output"
+
+device: "auto"
+# Use --workers 4 for parallel image decoding on supported hosts.
+num_workers: 0

@@ -55,12 +55,16 @@ def load_checkpoint(path, device="auto", config=None):
     model.mean = checkpoint.get("mean") or data.get("mean", IMAGENET_MEAN)
     model.std = checkpoint.get("std") or data.get("std", IMAGENET_STD)
     model.temperature = float(checkpoint.get("temperature", 1.0))
+    model.tta = checkpoint.get("tta", False)
+    if not isinstance(model.tta, bool):
+        raise ValueError("Checkpoint tta must be a boolean.")
     model.calibration = checkpoint.get("calibration")
     model.seed = checkpoint.get("seed")
     if model.seed is None:
         model.seed = config.get("project", {}).get("seed", 42)
     model.evaluation = checkpoint.get("evaluation")
     model.epoch = checkpoint.get("epoch")
+    model.initial_epoch = checkpoint.get("initial_epoch") or 0
     model.val_f1_macro = checkpoint.get("val_f1_macro")
     if not 0 < model.temperature < float("inf"):
         raise ValueError("Invalid temperature in checkpoint.")

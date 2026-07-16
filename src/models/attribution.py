@@ -2,10 +2,12 @@
 
 import torch
 
+from .views import align_maps, view_logits
+
 
 @torch.enable_grad()
-def grad_cam(model, inputs, class_index=None, target_layer=None):
-    """Return raw logits and a normalized, native-resolution Grad-CAM grid.
+def explain_views(model, inputs, class_index=None, target_layer=None):
+    """Return per-view logits and an aligned, normalized Grad-CAM grid.
 
     The caller should put the model in eval mode and serialize concurrent
     forwards on this instance while the temporary hook is active.
@@ -28,7 +30,8 @@ def grad_cam(model, inputs, class_index=None, target_layer=None):
     features = []
     hook = target_layer.register_forward_hook(lambda module, args, output: features.append(output))
     try:
-        logits = model(inputs.detach().requires_grad_(True))
+        views = view_logits(model, inputs.detach().requires_grad_(True))
+        logits = views.mean(0)
         if not features or features[-1].ndim != 4:
             raise ValueError("Target layer must produce a spatial feature map.")
         activation = features[-1]
@@ -39,5 +42,11 @@ def grad_cam(model, inputs, class_index=None, target_layer=None):
         hook.remove()
 
     weights = gradient.mean(dim=(2, 3), keepdim=True)
-    cam = (activation.detach() * weights).sum(dim=1)[0].relu().cpu()
-    return logits.detach(), cam / cam.max().clamp_min(1e-12)
+    cam = align_maps((activation.detach() * weights).sum(dim=1).relu().cpu())
+    return views.detach(), cam / cam.max().clamp_min(1e-12)
+
+
+def grad_cam(model, inputs, class_index=None, target_layer=None):
+    """Return aggregate raw logits and the map for the same prediction."""
+    views, grid = explain_views(model, inputs, class_index, target_layer)
+    return views.mean(0), grid

@@ -305,6 +305,7 @@ class Trainer:
                 'mean',
                 'std',
                 'seed',
+                'initial_epoch',
             )
         }
         for filename in ['last.pth', 'best_model.pth'] if is_best else ['last.pth']:

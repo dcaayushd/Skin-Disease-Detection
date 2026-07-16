@@ -4,9 +4,54 @@ This run trained a seven-class classifier on dermoscopic images for research and
 
 ## Key limitation
 
-The model assigned melanoma the highest score on **104 of 167** test images labeled melanoma. It missed **63**. Of these misses, 39 received melanocytic nevus as the leading class. Overall accuracy hides this failure mode. Do not use this checkpoint for clinical decisions.
+The four-view model matched **100 of 167** melanoma labels on the test split. Of the 67 misses, 44 were called melanocytic nevus and 19 were called benign keratosis. **34 misses had no review flag.** The original single-view model matched 104 of 167. Neither checkpoint has clinical validation.
 
-## Reference run
+## Four-view experiment
+
+The second stage loaded the original epoch 10 ResNet-18 and trained for six additional epochs on the same training lesions. It used random crops retaining at least 80% of the resized area, a fresh AdamW optimizer, initial backbone and head learning rates of 0.00003 and 0.00006, and a cosine schedule. See [the experiment configuration](../configs/finetune.yaml).
+
+The four views are the original image, horizontal and vertical reflections, and both flips together. The model averages their raw logits, divides by a validation-fitted temperature, then applies softmax. It processes four inputs per image. All four views come from one photograph.
+
+### Validation and selection
+
+Each training stage selected its checkpoint by single-view validation macro F1. Comparison of the following four configurations used the same 1,502 validation images and fitted a temperature for each configuration. The chosen model had the highest validation macro F1 and lowest calibrated validation log loss. Reusing the validation set for selection and scaling can make validation estimates optimistic.
+
+| Training epoch | Views | Macro F1 | Calibrated log loss |
+| ---: | ---: | ---: | ---: |
+| 10 | 1 | 0.683 | 0.5090 |
+| 10 | 4 | 0.673 | 0.4818 |
+| 16 | 1 | 0.667 | 0.4773 |
+| 16 | 4 | 0.694 | 0.4520 |
+
+### Paired test comparison
+
+Both checkpoints scored the same 1,502 images from 1,119 lesions. The original test results were already known during development. Treat this as an internal comparison. A fresh external cohort is still needed.
+
+| Metric | Original | Four views | Change | 95% interval for change |
+| --- | ---: | ---: | ---: | ---: |
+| Accuracy | 83.42% | 84.95% | +1.53 points | +0.06 to +2.95 |
+| Macro F1 | 0.706 | 0.714 | +0.008 | −0.032 to +0.047 |
+| Melanoma recall | 62.28% | 59.88% | −2.40 points | −7.69 to +2.34 |
+
+We resampled complete lesion groups with replacement 1,000 times, using the same groups for both models in each draw and subtracting the original score from the four-view score. Changes in percentage metrics are in percentage points. The intervals for macro F1 and melanoma recall include zero. These estimates exclude retraining variability.
+
+| Dataset class | Images | Original recall | Four-view recall | Four-view F1 | Unflagged errors |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Melanoma | 167 | 62.3% | 59.9% | 0.619 | 34 |
+| Melanocytic nevus | 1,006 | 92.7% | 93.7% | 0.934 | 32 |
+| Basal cell carcinoma | 77 | 77.9% | 79.2% | 0.739 | 4 |
+| Actinic keratosis | 49 | 69.4% | 51.0% | 0.581 | 13 |
+| Benign keratosis | 165 | 56.4% | 72.1% | 0.708 | 28 |
+| Dermatofibroma | 17 | 52.9% | 41.2% | 0.500 | 3 |
+| Vascular lesion | 21 | 95.2% | 100.0% | 0.913 | 0 |
+
+The accuracy gain came with lower recall for three labels, especially actinic keratosis. For the four-view model, the fitted temperature was 2.153. Test log loss was 0.4178, multiclass Brier score was 0.2141 and 15-bin expected calibration error was 2.30%.
+
+### Review flags
+
+The UI flags a leading score below 50% or a change in the top class between orientations. The flags help sort examples for inspection. These rules have no clinical validation. Of 1,502 test images, 105 had low scores, 231 had disagreement and 237 met either criterion. Flags covered 112 of 226 errors. The remaining 114 errors included 34 of the 67 missed melanomas.
+
+## Original single-view run
 
 The run used Python 3.13, PyTorch 2.6, torchvision 0.21, Apple MPS, seed 42 and four training loader workers. It fine-tuned an ImageNet-initialized ResNet-18 for 10 epochs. The best validation macro F1 was 0.683 at epoch 10. The optimizer, augmentation and loss settings are in [the default configuration](../configs/default.yaml).
 
