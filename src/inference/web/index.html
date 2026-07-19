@@ -60,6 +60,7 @@
                 <button id="heatmap" aria-pressed="false" disabled>
                   <svg><use href="/assets/icons.svg#layers" /></svg>Grad-CAM
                 </button>
+                <button id="split" aria-pressed="false" disabled>Split</button>
               </div>
             </div>
             <div
@@ -77,6 +78,22 @@
                 <img id="photo" draggable="false" alt="Selected dermoscopic image" />
                 <canvas id="map" hidden aria-label="Grad-CAM heatmap"></canvas>
               </div>
+              <div
+                id="divider"
+                role="slider"
+                tabindex="0"
+                aria-label="Heatmap reveal"
+                aria-valuemin="0"
+                aria-valuemax="100"
+                aria-valuenow="50"
+                hidden
+              >
+                <span
+                  ><svg><use href="/assets/icons.svg#arrow" /></svg
+                  ><svg><use href="/assets/icons.svg#arrow" /></svg
+                ></span>
+              </div>
+              <div id="layer-name" hidden></div>
               <div id="image-tools" hidden>
                 <div class="zoom">
                   <button class="icon" id="minus" aria-label="Zoom out">
@@ -99,8 +116,19 @@
                 <svg><use href="/assets/icons.svg#close" /></svg>
               </button>
             </div>
+            <p id="quality-note" class="limitation" hidden></p>
+            <div id="cam-tools" hidden>
+              <label
+                >Class
+                <select id="cam-class" aria-label="Heatmap class"></select
+              ></label>
+              <label
+                >Opacity <input id="opacity" type="range" min="5" max="100" value="68" />
+                <output id="opacity-value" for="opacity">68%</output></label
+              >
+            </div>
             <p id="cam-note" hidden>
-              Warmer areas contributed more to the top score. This map cannot outline the lesion.
+              Warmer areas show stronger contributions within this map. Each class uses its own scale.
             </p>
             <div class="samples" hidden>
               <div class="section-title">
@@ -135,6 +163,7 @@
               <p id="caution" hidden></p>
               <div class="distribution-title">
                 <h3>Class probabilities</h3>
+                <small id="map-hint" hidden>Select a class to view its map</small>
                 <button class="icon" data-help aria-label="About class probabilities">
                   <svg><use href="/assets/icons.svg#info" /></svg>
                 </button>
@@ -189,19 +218,22 @@
                 <button data-filter="flagged" aria-pressed="false">Flagged</button>
                 <button data-filter="failed" aria-pressed="false">Failed</button>
               </div>
-              <select id="batch-order" aria-label="Sort results">
-                <option value="review">Flagged first</option>
-                <option value="confidence">Lowest score first</option>
-                <option value="original">Upload order</option>
-              </select>
+              <div class="batch-selectors">
+                <select id="batch-label" aria-label="Filter by candidate class"></select>
+                <select id="batch-order" aria-label="Sort results">
+                  <option value="review">Flagged first</option>
+                  <option value="confidence">Lowest score first</option>
+                  <option value="original">Upload order</option>
+                </select>
+              </div>
             </div>
             <div class="batch-row batch-head" aria-hidden="true">
               <span>Image</span><span>Top prediction</span><span>Top score</span><span>Review</span>
             </div>
             <div id="batch-rows"></div>
             <p class="batch-note">
-              A review flag marks a low score or disagreement across views. Unflagged predictions can
-              still be wrong. New batches replace this list.
+              Flags mark image quality warnings, low scores, disagreement across views or additional
+              candidates. Unflagged predictions can still be wrong. New batches replace this list.
             </p>
           </div>
         </div>
@@ -212,15 +244,67 @@
             <h1>Session history</h1>
             <p>Up to 20 images stay in this tab until you clear them or reload the page.</p>
           </div>
-          <button class="outline" id="clear">Clear history</button>
+          <div class="history-actions">
+            <a class="primary compare-link" id="compare-link" href="#compare" hidden>
+              <svg><use href="/assets/icons.svg#compare" /></svg>Compare images
+            </a>
+            <button class="outline" id="clear">Clear history</button>
+          </div>
         </div>
         <div class="card" id="entries"></div>
+      </section>
+      <section id="compare" hidden>
+        <div class="page-title">
+          <div>
+            <h1>Compare images</h1>
+            <p>
+              Inspect two session results. Score differences cannot establish a change in a skin
+              condition.
+            </p>
+          </div>
+          <a href="#history" class="back-history">Back to history</a>
+        </div>
+        <div class="card" id="pair-empty">
+          <h2>Two analyses are needed</h2>
+          <p>Analyze two images or open two batch results to compare them here.</p>
+          <a class="back-history" href="#analysis">Go to analysis</a>
+        </div>
+        <div id="pair-workspace" hidden>
+          <div class="card pair-controls">
+            <div class="switch" role="group" aria-label="Comparison mode">
+              <button id="pair-original" aria-pressed="true">Originals</button>
+              <button id="pair-maps" aria-pressed="false">Grad-CAM</button>
+            </div>
+            <label
+              >Map class
+              <select id="pair-class"></select
+            ></label>
+            <label
+              >Linked zoom
+              <input id="pair-zoom" type="range" min="100" max="300" value="100" step="25" />
+              <output id="pair-scale" for="pair-zoom">100%</output>
+            </label>
+          </div>
+          <div id="pair-images"></div>
+          <section class="card pair-distribution">
+            <div class="section-title">
+              <h2>
+                <svg><use href="/assets/icons.svg#chart" /></svg>Score comparison
+              </h2>
+              <button class="outline" id="swap">Swap A and B</button>
+            </div>
+            <p>Differences are in percentage points. Each heatmap has its own scale.</p>
+            <div id="pair-table"></div>
+          </section>
+        </div>
       </section>
       <section id="model" hidden>
         <div class="page-title">
           <div>
             <h1>Model details</h1>
-            <p>Configuration and measured performance of the loaded checkpoint.</p>
+            <p id="model-description">
+              Configuration and measured performance of the loaded checkpoint.
+            </p>
           </div>
         </div>
         <div id="details" class="card"></div>
@@ -243,13 +327,17 @@
       <h3>Image input</h3>
       <p>
         Choose a sample or drop dermoscopic images onto the viewer. JPEG, PNG and WebP files up to 10 MiB
-        and 16 megapixels are supported. Only use images you have permission to process.
+        and 16 megapixels are supported. Only use images you have permission to process. The viewer
+        rejects solid images and warns about low resolution, low contrast or severe stretching. These
+        checks cannot verify that a photo is dermoscopic.
       </p>
       <h3>Reading the scores</h3>
       <p>
         The model ranks its known classes for every input, including unrelated images. Scores are
         relative to those classes. A top score below 50% triggers a review flag. Four-view models also
         flag changes in the leading class when the image is flipped. Agreement cannot establish accuracy.
+        With review cutoffs enabled, other labels that meet their validation cutoffs appear as
+        candidates. The model can miss a label even when all views agree.
       </p>
       <h3>Batch review</h3>
       <p>
@@ -259,8 +347,14 @@
       </p>
       <h3>Grad-CAM</h3>
       <p>
-        The overlay shows which regions contributed to the top class. Drag to pan when zoomed in. Select
-        the zoom percentage to reset.
+        Pick a class to show its activation map. In Split mode, drag the divider or use the arrow keys.
+        Each map is scaled separately and cannot outline a lesion. Drag to pan when zoomed in.
+      </p>
+      <h3>Comparing images</h3>
+      <p>
+        Open History after two analyses to compare them side by side. Select a class to view its maps on
+        both images. Score differences are percentage points and cannot establish a change in a skin
+        condition.
       </p>
       <h3>Privacy</h3>
       <p>

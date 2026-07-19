@@ -1,8 +1,10 @@
 # Skin Disease Detection · DermaLens
 
-DermaLens is a local research workspace for seven-class classification of dermoscopic images. It combines a PyTorch training pipeline with a FastAPI web interface. Inspect ranked scores and Grad-CAM overlays, review batches of up to 50 images, and compare checkpoints on the same test lesions. The model details page shows the leading errors for each dataset label.
+DermaLens is a local research workspace for seven-class classification of dermoscopic images. Train and compare PyTorch models on lesion-disjoint splits, inspect their errors and explore individual predictions in a FastAPI web interface.
 
 **Research use only.** The classifier assigns scores even to unrelated images. A prediction cannot diagnose or exclude a condition. Check the [model card](docs/MODEL_CARD.md) for the measured error rates and limitations of the reference run.
+
+On 1,502 internal test photos, the two-model blend reached **86.09% accuracy** and **0.730 macro F1**, up from 84.95% and 0.714. Melanoma recall fell from 59.9% to 57.5%. The paired 95% intervals for these changes include zero. The new review rules flagged 570 images, capturing 180 of 209 errors. Ten melanoma misses went unflagged.
 
 [![DermaLens model details with the reference run’s test metrics and class breakdown](docs/model-details.png)](docs/MODEL_CARD.md)
 
@@ -16,27 +18,28 @@ source .venv/bin/activate
 python -m pip install -r requirements.txt
 ```
 
-If you already have a trained checkpoint, supply its path and open [localhost:7860](http://127.0.0.1:7860/).
+Start the workspace and open [localhost:7860](http://127.0.0.1:7860/).
 
 ```bash
-python scripts/predict.py --demo --model models/checkpoints/review.pth
+python scripts/predict.py --demo
 ```
 
-The four-view example uses `review.pth`. Substitute `calibrated.pth` to run the original single-view checkpoint. The app binds to the local machine. If the seven example files are present in the prepared HAM10000 test directory, it loads a sample and runs the model. Use `--no-samples` to start with a blank viewer. The UI also works with `best_model.pth`, though that training checkpoint lacks the post-training calibration and test report. Without weights the app shows an offline state.
+**Without weights**, open **Model details** for a saved, interactive report of the HAM10000 reference run. Switch between per-image and per-lesion results, inspect errors in the confusion matrix and compare mean scores with observed accuracy. The app labels the reference report and leaves predictions offline.
 
-- Drop a JPEG, PNG or WebP onto the viewer or use **Upload image**.
-- Select **Grad-CAM** to inspect contributions to the leading score. Zoom in and drag to pan. The overlay does not establish the lesion boundary.
-- Open **Batch** or drop several images onto the viewer. Sort by confidence or review flag, filter failures, and select a row for Grad-CAM. **Export CSV** saves all rows in upload order, including filenames, class scores and errors. Clearing the batch releases its images. Opened analyses have a separate history.
-- Expand the view agreement line to see the leading class for each flip. A top score below 50% or a change of leading class raises a review flag. The reference four-view run still made **114 unflagged errors**.
-- In **Model details**, open the baseline comparison and select a dataset label to explore the confusion counts. Earlier checkpoints may lack these aggregates.
-- **History** holds up to 20 image results in the current tab. Clear it or reload to discard them.
-- **Download report** saves class scores, model metadata and any available attribution grid. The report includes the filename. It omits the source image.
+**With weights**, pass `--model path/to/checkpoint.pth` or set `MODEL_PATH`. Otherwise the app looks under `models/checkpoints/` for `study.pth`, `review.pth`, `calibrated.pth` and `best_model.pth` in that order. The app binds to loopback. It can load seven examples from the prepared test directory. Use `--no-samples` for a blank viewer.
+
+- **Analysis** accepts JPEG, PNG and WebP files. It flags low resolution, low contrast and large aspect ratio changes. Uniform inputs are rejected. These checks cannot verify that an image belongs to a supported class.
+- **Grad-CAM** shows each available class map. Pick a score, adjust opacity or drag the **Split** divider to inspect the original alongside the overlay. Zoom and pan together. Map colors are scaled separately and do not define a lesion boundary.
+- **Review flags** mark a top score below 50%, disagreement among views or multiple candidates. Additional candidates use class-specific cutoffs learned on validation lesions. The leading class and ranking stay unchanged.
+- **History** holds 20 results in the current tab. Select **Compare images** to inspect two originals, compare the same class map and measure score differences in percentage points. Swapping sides uses the stored results. Clear history or reload to discard them.
+- **Batch** accepts up to 50 files. Filter by candidate class, flag or failure. Open a row to request maps or export all rows, including errors, as CSV in upload order. Clear the batch and History separately.
+- **Download report** saves a JSON file with the filename, class scores, review reasons, model information and available attribution grids. The original photo is omitted. Handle filenames and results as sensitive data.
 
 The UI serves its fonts, icons, JavaScript and styles locally. No frontend build is required. The legacy Gradio interface remains available via `--gradio`.
 
 ## Train from a fresh clone
 
-Datasets, weights and generated evaluation files are excluded from Git. Obtain [HAM10000](https://www.kaggle.com/datasets/kmader/skin-cancer-mnist-ham10000) and place its metadata and image directories under `data/raw/skin-cancer-mnist-ham10000/`. The preparation and audit scripts use only the Python standard library.
+Datasets, weights and per-image evaluation files stay outside Git. Only a report of aggregate results is bundled with the UI. Obtain [HAM10000](https://www.kaggle.com/datasets/kmader/skin-cancer-mnist-ham10000) and place its metadata and image directories under `data/raw/skin-cancer-mnist-ham10000/`. The preparation and audit scripts use only the Python standard library.
 
 ```bash
 DATA=data/raw/skin-cancer-mnist-ham10000
@@ -51,6 +54,8 @@ python scripts/predict.py --demo --model models/checkpoints/calibrated.pth
 Hard links save disk space. Treat linked images as read-only, or omit `--operation hardlink` to copy them. The first pretrained run may download ImageNet weights. Use `--workers 0` for in-process loading. The default device preference is CUDA, then Apple MPS, then CPU.
 
 The default [configuration](configs/default.yaml) uses ResNet-18, a faster learning rate for the classifier head, inverse square-root class weights from the training split and validation macro F1 for checkpoint selection. The scheduler uses validation log loss. Training writes the best and latest states to `models/checkpoints/`, plus history and metrics to `models/logs/`.
+
+If interrupted, repeat the training command with `--resume`. It restores the last completed epoch, optimizer, schedule and logs. Keep the same configuration, data assignments and checkpoint directory. A new fine-tuning stage uses `--init-from`. See [the recovery notes](docs/ARCHITECTURE.md#recovery) for reproducibility limits.
 
 With `--calibrate-to`, evaluation fits a temperature on validation logits and saves a separate inference checkpoint. It scores the test split and writes the full report, confusion matrix, ROC curves and precision–recall curves to `output/evaluation/`. Use `--no-plots` for a JSON-only report. Keep the test split out of hyperparameter selection.
 
@@ -76,17 +81,47 @@ python scripts/predict.py --demo --model models/checkpoints/review.pth
 
 On this split, accuracy increased from 83.42% to 84.95%, but melanoma recall fell from 62.3% to 59.9%. The [model card](docs/MODEL_CARD.md) reports per-class changes and paired bootstrap intervals. Four-view scoring processes four times as many inputs. Reduce `--batch_size` if memory is limited.
 
+## Compare training strategies
+
+The [ResNet-50 configuration](configs/resnet50.yaml) uses ImageNet V2 weights, frozen early layers, a OneCycle schedule and square-image augmentations. The [lesion sampling experiment](configs/lesion.yaml) starts from the original ResNet-18 and rotates one photo per training lesion per epoch. Both write to separate directories under `output/`.
+
+```bash
+python scripts/train.py --config configs/resnet50.yaml --workers 4
+python scripts/train.py --config configs/lesion.yaml --workers 4
+R18=output/finetune/checkpoints/best_model.pth
+R50=output/resnet50/checkpoints/best_model.pth
+for MODEL in "$R18" "$R50" output/lesion/checkpoints/best_model.pth; do
+  python scripts/evaluate.py --model "$MODEL" --validation-only --tta --batch_size 16
+done
+python scripts/evaluate.py --model "$R50" --blend-with "$R18" --validation-only \
+  --tta --review-coverage 0.90 --batch_size 16
+```
+
+The blend averages the two models’ raw logits and fits one temperature. `--review-coverage 0.90` targets inclusion of each class on at least 90% of that class’s validation lesions, using the lowest true-class score across each lesion’s photos. It provides no guarantee on new data. The [model card](docs/MODEL_CARD.md) records the selection and its trade-offs.
+
+The reference run selected the equal blend for its higher validation macro F1 and lower log loss. The full command below compares it with the previous four-view ResNet-18. You can omit `--compare-to` if you have no baseline checkpoint.
+
+```bash
+python scripts/evaluate.py --model "$R50" --blend-with "$R18" --tta \
+  --review-coverage 0.90 --batch_size 16 --compare-to models/checkpoints/review.pth \
+  --calibrate-to models/checkpoints/study.pth --output_dir output/study/evaluation \
+  --reference-json output/study/reference.json
+python scripts/predict.py --demo --model models/checkpoints/study.pth
+```
+
+`study.pth` contains both models, their input settings, the shared temperature, the candidate cutoffs and aggregate test results. It can run without either source checkpoint. This configuration processes four orientations through each of two networks, so it takes more memory and time than a single model. For a smaller deployment, retain the ResNet-18 checkpoint. Use `--reference-json` to generate a separate aggregate report. The bundled offline copy is at `src/inference/web/reference.json`. Keep the full per-image evaluation file outside the web directory.
+
 ## Run inference and export
 
 ```bash
-MODEL=models/checkpoints/review.pth
+MODEL=models/checkpoints/study.pth
 python scripts/predict.py --model "$MODEL" --image /path/to/image.jpg
 python scripts/predict.py --model "$MODEL" --directory /path/to/images --batch_size 16
-python scripts/export_model.py --model "$MODEL" --device cpu --output models/exports/review.ts
+python scripts/export_model.py --model "$MODEL" --device cpu --output models/exports/study.ts
 MODEL_PATH="$MODEL" python -m uvicorn src.inference.api:app --host 127.0.0.1 --port 8000
 ```
 
-TorchScript includes the checkpoint’s view aggregation and returns raw logits. Pass the original normalized tensor once, then divide logits by the temperature from `review.ts.json` before softmax. The sidecar also records class order and preprocessing. The HTTP service exposes the workspace at `/` in a browser and its API documentation at `/docs`.
+TorchScript includes the checkpoint’s view aggregation and returns raw logits. Pass the original normalized tensor once, then divide logits by the temperature from `study.ts.json` before softmax. The sidecar also records class order, preprocessing, ensemble member information and any review cutoffs. The aggregate logits alone cannot reproduce per-view disagreement. The HTTP service exposes the workspace at `/` in a browser and its API documentation at `/docs`.
 
 ## Verify
 
@@ -94,7 +129,15 @@ TorchScript includes the checkpoint’s view aggregation and returns raw logits.
 python -m pytest -q
 ```
 
-Tests use generated images and local model instances. They require neither HAM10000 nor downloaded weights.
+Python tests use generated images and local model instances. They need neither HAM10000 nor downloaded weights.
+
+The optional browser suite exercises a running calibrated demo with all seven examples enabled. It requires Node.js, Playwright Core and a local Chromium-based browser. Set `BROWSER_PATH` to the executable. Screenshots are disabled unless `SCREENSHOTS` points to a directory.
+
+```bash
+DEPS=$(mktemp -d)
+npm install --prefix "$DEPS" playwright-core
+NODE_PATH="$DEPS/node_modules" BROWSER_PATH=/path/to/chromium node tests/browser/workspace.cjs
+```
 
 [Data preparation and audits](docs/DATASET.md) · [Architecture](docs/ARCHITECTURE.md) · [API](docs/API.md) · [Reference evaluation](docs/MODEL_CARD.md)
 

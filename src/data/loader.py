@@ -1,6 +1,7 @@
 """DataLoader Utilities"""
 
 import csv
+import hashlib
 import json
 import os
 import random
@@ -11,7 +12,7 @@ from typing import Optional, Tuple, List, Sequence, Dict
 from pathlib import Path
 
 import torch
-from torch.utils.data import DataLoader, WeightedRandomSampler
+from torch.utils.data import DataLoader, Sampler, WeightedRandomSampler
 import numpy as np
 
 from ..labels import SPLIT_NAMES
@@ -44,6 +45,59 @@ def _init_worker(_worker_id: int) -> None:
             continue
 
 
+class LesionSampler(Sampler[int]):
+    """One photo per lesion each epoch, rotating without replacement within a lesion."""
+
+    def __init__(self, dataset, seed=42, shuffle=True):
+        groups = getattr(dataset, "group_ids", None)
+        if groups is None or len(groups) != len(dataset.samples) or not all(groups):
+            raise ValueError("Lesion sampling requires a complete grouped manifest.")
+        members = defaultdict(list)
+        labels = {}
+        for index, (group, (_, label)) in enumerate(zip(groups, dataset.samples)):
+            if labels.setdefault(group, label) != label:
+                raise ValueError(f"Inconsistent class labels within lesion {group}.")
+            members[group].append(index)
+        self.labels = list(labels.values())
+        self.members = list(members.values())
+        self.seed = seed
+        self.epoch = 0
+        self.shuffle = shuffle
+        if shuffle:
+            rng = random.Random(seed)
+            for photos in self.members:
+                rng.shuffle(photos)
+
+    def set_epoch(self, epoch):
+        self.epoch = epoch
+
+    def __len__(self):
+        return len(self.members)
+
+    def __iter__(self):
+        indices = [photos[self.epoch % len(photos)] for photos in self.members]
+        if self.shuffle:
+            random.Random(self.seed + self.epoch).shuffle(indices)
+        return iter(indices)
+
+
+def split_signature(train_dataset, val_dataset):
+    """Identify ordered training and validation assignments independently of their root.
+
+    Two splits can have the same size and class counts but include different
+    images. Record paths relative to each dataset, labels and group membership.
+    The separate data audit checks the contents of the files.
+    """
+    digest = hashlib.sha256()
+    for split, dataset in (("train", train_dataset), ("val", val_dataset)):
+        groups = getattr(dataset, "group_ids", None)
+        for i, (path, label) in enumerate(dataset.samples):
+            key = path.relative_to(dataset.root).as_posix()
+            row = (split, key, int(label), groups[i] if groups is not None else None)
+            digest.update(json.dumps(row, separators=(",", ":")).encode() + b"\n")
+    return digest.hexdigest()
+
+
 def create_data_loaders(
     data_dir: str,
     batch_size: int = 32,
@@ -59,6 +113,7 @@ def create_data_loaders(
     persistent_workers: bool = False,
     mean: Sequence[float] = IMAGENET_MEAN,
     std: Sequence[float] = IMAGENET_STD,
+    one_view_per_lesion: bool = False,
 ) -> Tuple[DataLoader, DataLoader, DataLoader]:
     """Build deterministic loaders, with augmentation confined to training."""
     root = Path(data_dir)
@@ -102,11 +157,13 @@ def create_data_loaders(
             name: SubsetDataset(full, splits[name], transforms[name]) for name in SPLIT_NAMES
         }
 
+    sampler = LesionSampler(datasets["train"], seed, shuffle) if one_view_per_lesion else None
     return tuple(
         DataLoader(
             datasets[name],
             batch_size=batch_size,
-            shuffle=shuffle and name == 'train',
+            shuffle=shuffle and name == 'train' and sampler is None,
+            sampler=sampler if name == 'train' else None,
             num_workers=num_workers,
             persistent_workers=persistent_workers and num_workers > 0,
             worker_init_fn=_init_worker,
@@ -238,6 +295,7 @@ class SubsetDataset:
 
     def __init__(self, dataset, indices, transform):
         self.dataset = dataset
+        self.root = dataset.root
         self.indices = indices
         self.transform = transform
         self.samples = [dataset.samples[i] for i in indices]

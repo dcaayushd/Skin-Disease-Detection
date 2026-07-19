@@ -1,18 +1,84 @@
-# Model card · ResNet-18 on HAM10000
+# Model card · DermaLens on HAM10000
 
-This run trained a seven-class classifier on dermoscopic images for research and software evaluation. The model always ranks its known labels. It cannot verify that an image is a dermoscopic photo or determine whether a condition is absent.
+DermaLens ranks seven dataset classes for dermoscopic images. The reference model combines ResNet-50 and ResNet-18. This is a research experiment with no external clinical validation. A high score cannot rule out other conditions, verify the input type or establish a diagnosis.
 
-## Key limitation
+**Key limitation.** The blend ranked melanoma first on 96 of 167 melanoma images, four fewer than the previous ResNet-18. Of the 71 misses, 48 were classified as melanocytic nevus, 18 as benign keratosis, three as actinic keratosis and two as basal cell carcinoma. Ten misses raised no review flag.
+
+## Selection on validation data
+
+Every configuration used the same lesion-disjoint split. The [data audit](#data-audit) found 1,116 validation lesions. Each training stage selected its checkpoint by single-view validation macro F1. The comparison below uses four orientations of each of the 1,502 validation photos and fits one temperature per configuration.
+
+| Candidate | Macro F1 | Mean recall | Melanoma recall | Calibrated log loss |
+| --- | ---: | ---: | ---: | ---: |
+| Previous ResNet-18, epoch 16 | 0.694 | 69.5% | 56.9% | 0.4520 |
+| ResNet-18, rotating one photo per lesion | 0.673 | 68.8% | 59.9% | 0.4669 |
+| ResNet-50, epoch 8 | 0.678 | 66.8% | 50.9% | 0.4967 |
+| Equal blend of epochs 8 and 16 | **0.719** | 69.1% | 58.7% | **0.4283** |
+
+The blend had the best validation macro F1 and log loss. Its mean recall was 0.4 percentage points below the previous model. The rotating sampler had the highest melanoma recall on validation. No new test measurement was used to select among these candidates. Earlier test results were already known during development, so the comparison is internal.
+
+- The [ResNet-50 run](../configs/resnet50.yaml) used ImageNet V2 initialization with two frozen blocks, independent flips, quarter turns and random crops. AdamW and OneCycleLR used peak backbone and head rates of 0.00008 and 0.0008. Training lasted 10 epochs, resuming after epoch 7.
+- The [rotating sampler](../configs/lesion.yaml) started from the original epoch 10 ResNet-18. It used 5,235 training lesions per epoch for eight more epochs. Its class weights were proportional to lesion counts raised to −0.75.
+- The selected blend averages raw logits from the two networks and four reflected views per photo. A shared temperature of 1.952 reduced validation log loss from 0.5375 to 0.4283. A single orientation for the blend produced 0.702 macro F1 and 0.4429 calibrated log loss.
+
+## Paired test results
+
+The selected blend and the previous four-view ResNet-18 scored the same 1,502 photos from 1,119 lesions. The blend matched 1,293 labels, 17 more than the previous checkpoint. Accuracy, macro F1 and melanoma recall changes all have paired 95% intervals that include zero. The data remain compatible with a loss or gain on each of these metrics.
+
+| Metric | Previous | Blend | Change | 95% interval for change |
+| --- | ---: | ---: | ---: | ---: |
+| Accuracy | 84.95% | 86.09% | +1.13 points | −0.002 to +2.210 |
+| Macro F1 | 0.714 | 0.730 | +0.016 | −0.012 to +0.044 |
+| Melanoma recall | 59.88% | 57.49% | −2.40 points | −8.33 to +3.19 |
+| Actinic keratosis recall | 51.02% | 42.86% | −8.16 points | −21.22 to +5.26 |
+
+The intervals resample whole lesions 1,000 times with the same groups for both models in each draw. Changes use unrounded scores. For this fixed blend, the 95% accuracy interval was 83.87%–88.23% and the macro F1 interval was 0.673–0.781. Retraining variability and shifts to new populations are outside these intervals.
+
+| Dataset label | Images | Top matches | Previous recall | Blend recall | Blend F1 | In candidate list | Unflagged errors |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Melanoma | 167 | 96 | 59.9% | 57.5% | 0.625 | 151 | 10 |
+| Melanocytic nevus | 1,006 | 957 | 93.7% | 95.1% | 0.939 | 957 | 16 |
+| Basal cell carcinoma | 77 | 64 | 79.2% | 83.1% | 0.766 | 76 | 0 |
+| Actinic keratosis | 49 | 21 | 51.0% | 42.9% | 0.545 | 46 | 2 |
+| Benign keratosis | 165 | 127 | 72.1% | 77.0% | 0.738 | 155 | 1 |
+| Dermatofibroma | 17 | 7 | 41.2% | 41.2% | 0.538 | 13 | 0 |
+| Vascular lesion | 21 | 21 | 100.0% | 100.0% | 0.955 | 21 | 0 |
+
+Mean recall across the seven classes changed from 71.02% to 70.96%. Test log loss decreased from 0.4178 to 0.3929, Brier score from 0.2141 to 0.2040 and 15-bin expected calibration error from 2.30% to 1.81%. The largest class contributes 1,006 of 1,502 images. Overall accuracy can hide failures on smaller classes.
+
+### Review workload
+
+The score and view rules flag a top score below 50% or a different leading class among the four views. The new rule also flags any image with multiple candidates. This changes what gets flagged while leaving the leading class unchanged.
+
+| Configuration | Images flagged | Errors flagged | Errors unflagged | Melanoma misses unflagged |
+| --- | ---: | ---: | ---: | ---: |
+| Previous ResNet-18 with score and view rules | 237 | 112 / 226 | 114 | 34 |
+| Blend with score and view rules | 178 | 84 / 209 | 125 | 52 |
+| Blend including candidate lists | 570 | 180 / 209 | 29 | 10 |
+
+With the model fixed, the extra rule added 392 photos to the review queue and flagged 96 more errors. Its lists averaged 1.60 labels and included the dataset class for 1,419 of 1,502 images (94.47%). All photos included the dataset class for 1,055 of 1,119 lesions (94.28%).
+
+List coverage and top-class recall answer different questions. For example, melanoma appeared on 471 lists. Of those, 151 images had the melanoma reference label and 320 had another label. The model still made 71 top-class errors on melanoma images.
+
+The cutoffs target 90% of validation lesions within each class. A lesion contributes its lowest true-class score across its photos. The same validation data were used for checkpoint selection, temperature scaling and cutoffs. Coverage can change on new data, especially for rare classes such as dermatofibroma with just ten validation lesions.
+
+### One vote per lesion
+
+The per-lesion report averages calibrated probabilities for photos sharing a lesion ID. The top class matched 999 of 1,119 lesion labels (89.28%) with a macro F1 of 0.756. Melanoma recall was 52 of 92 (56.52%). This evaluation counts a repeated lesion once and uses additional views when available. Its accuracy cannot be substituted for the performance on single uploads.
+
+The [aggregate report](../src/inference/web/reference.json) contains the exact counts, bin statistics, cutoffs and intervals used by the offline viewer. The [reproduction steps](../README.md#compare-training-strategies) generate separate local weights and per-photo reports.
+
+## Previous ResNet-18 baseline
 
 The four-view model matched **100 of 167** melanoma labels on the test split. Of the 67 misses, 44 were called melanocytic nevus and 19 were called benign keratosis. **34 misses had no review flag.** The original single-view model matched 104 of 167. Neither checkpoint has clinical validation.
 
-## Four-view experiment
+### Four-view training
 
 The second stage loaded the original epoch 10 ResNet-18 and trained for six additional epochs on the same training lesions. It used random crops retaining at least 80% of the resized area, a fresh AdamW optimizer, initial backbone and head learning rates of 0.00003 and 0.00006, and a cosine schedule. See [the experiment configuration](../configs/finetune.yaml).
 
 The four views are the original image, horizontal and vertical reflections, and both flips together. The model averages their raw logits, divides by a validation-fitted temperature, then applies softmax. It processes four inputs per image. All four views come from one photograph.
 
-### Validation and selection
+### Earlier validation and selection
 
 Each training stage selected its checkpoint by single-view validation macro F1. Comparison of the following four configurations used the same 1,502 validation images and fitted a temperature for each configuration. The chosen model had the highest validation macro F1 and lowest calibrated validation log loss. Reusing the validation set for selection and scaling can make validation estimates optimistic.
 
@@ -49,7 +115,7 @@ The accuracy gain came with lower recall for three labels, especially actinic ke
 
 ### Review flags
 
-The UI flags a leading score below 50% or a change in the top class between orientations. The flags help sort examples for inspection. These rules have no clinical validation. Of 1,502 test images, 105 had low scores, 231 had disagreement and 237 met either criterion. Flags covered 112 of 226 errors. The remaining 114 errors included 34 of the 67 missed melanomas.
+The previous checkpoint flags a leading score below 50% or a change in the top class between orientations. The flags help sort examples for inspection. These rules have no clinical validation. Of 1,502 test images, 105 had low scores, 231 had disagreement and 237 met either criterion. Flags covered 112 of 226 errors. The remaining 114 errors included 34 of the 67 missed melanomas.
 
 ## Original single-view run
 

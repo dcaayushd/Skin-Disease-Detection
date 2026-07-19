@@ -12,6 +12,11 @@ export const icon = (name) => {
   return svg;
 };
 export const formatName = (key) => key.charAt(0).toUpperCase() + key.slice(1).replaceAll("_", " ");
+export const qualityNotes = {
+  upscaled: "The original is smaller than the model input.",
+  low_contrast: "The image has little contrast.",
+  aspect_ratio: "Resizing substantially changes the image proportions.",
+};
 export const formatScore = (score) => {
   if (score > 0 && score < 0.001) return "<0.1%";
   if (score > 0.999 && score < 1) return ">99.9%";

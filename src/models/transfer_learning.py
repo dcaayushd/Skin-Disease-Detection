@@ -48,17 +48,39 @@ class ResNetTransferModel(TransferLearningModel):
         self,
         architecture: str = 'resnet50',
         num_classes: int = 7,
-        pretrained: bool = True,
+        pretrained: bool | str = True,
         dropout: float = 0.5,
         freeze_backbone: bool = False
     ):
         if architecture not in self.ARCHITECTURES:
             raise ValueError(f"Unknown ResNet: {architecture}")
 
-        weights = 'IMAGENET1K_V1' if pretrained else None
+        weights = pretrained if isinstance(pretrained, str) else ('IMAGENET1K_V1' if pretrained else None)
         base_model = self.ARCHITECTURES[architecture](weights=weights)
 
         super().__init__(base_model, num_classes, dropout, freeze_backbone)
+        self.frozen_blocks = ()
+
+    def freeze_early_blocks(self, count):
+        """Freeze the stem, then residual stages in order, including BatchNorm buffers."""
+        if type(count) is not int or count < 0 or count > 5:
+            raise ValueError("freeze_blocks must be between 0 and 5.")
+        base = self.base_model
+        blocks = ((base.conv1, base.bn1), (base.layer1,), (base.layer2,),
+                  (base.layer3,), (base.layer4,))
+        for module in self.frozen_blocks:
+            module.requires_grad_(True)
+            module.train(self.training)
+        self.frozen_blocks = tuple(module for block in blocks[:count] for module in block)
+        for module in self.frozen_blocks:
+            module.requires_grad_(False)
+            module.eval()
+
+    def train(self, mode=True):
+        super().train(mode)
+        for module in self.frozen_blocks:
+            module.eval()
+        return self
 
     def _replace_classifier(self):
         in_features = self.base_model.fc.in_features
@@ -238,7 +260,7 @@ MODEL_REGISTRY = {
 def get_transfer_model(
     architecture: str,
     num_classes: int = 7,
-    pretrained: bool = True,
+    pretrained: bool | str = True,
     dropout: float = 0.5,
     freeze_backbone: bool = False,
     **kwargs
@@ -248,7 +270,7 @@ def get_transfer_model(
     Args:
         architecture: Model architecture name
         num_classes: Number of output classes
-        pretrained: Use pretrained weights
+        pretrained: Enable pretrained weights or choose a named ResNet weights enum
         dropout: Dropout rate
         freeze_backbone: Freeze backbone weights
         **kwargs: Additional arguments
@@ -263,6 +285,8 @@ def get_transfer_model(
         )
 
     model_class = MODEL_REGISTRY[architecture]
+    if isinstance(pretrained, str) and model_class is not ResNetTransferModel:
+        raise ValueError("Named ImageNet weights are currently supported for ResNet only.")
     return model_class(
         num_classes=num_classes,
         pretrained=pretrained,

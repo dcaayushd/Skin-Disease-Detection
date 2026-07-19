@@ -10,7 +10,8 @@ from torch.utils.data import DataLoader
 import numpy as np
 from tqdm import tqdm
 
-from .metrics import MetricsCalculator
+from .metrics import MetricsCalculator, reliability_bins
+from ..models.review import candidate_mask
 from ..models.views import DEFAULT_THRESHOLD, score_views, view_logits
 
 
@@ -73,11 +74,46 @@ class ModelEvaluator:
         confusion = self.metrics_calc.get_confusion_matrix(y_true, y_pred)
         flagged = np.logical_or(low_scores, disagreements)
         errors = y_pred != y_true
+        groups = getattr(data_loader.dataset, "group_ids", None)
+        if not isinstance(data_loader.sampler, torch.utils.data.SequentialSampler) or (
+            groups is not None and len(groups) != len(y_true)
+        ):
+            groups = None
+        lesions = (
+            self.metrics_calc.pool_lesions(y_true, y_proba, groups) if groups is not None else None
+        )
+        policy = getattr(self.model, "review_policy", None)
+        extra = {}
+        if policy:
+            candidates = candidate_mask(torch.from_numpy(y_proba), policy).numpy()
+            included = candidates[np.arange(len(y_true)), y_true]
+            sizes = candidates.sum(axis=1)
+            extra = dict(
+                multiple_candidates=int((sizes > 1).sum()),
+                average_size=float(sizes.mean()),
+                label_coverage=float(included.mean()),
+                original_flagged=int(flagged.sum()),
+                original_flagged_errors=int((flagged & errors).sum()),
+            )
+            if lesions is not None:
+                unique, inverse = np.unique(groups, return_inverse=True)
+                all_views = np.ones(len(unique), dtype=bool)
+                np.logical_and.at(all_views, inverse, included)
+                extra["lesion_coverage"] = float(all_views.mean())
+            for index, name in enumerate(self.class_names):
+                rows = y_true == index
+                per_class[name]["candidate_count"] = int(candidates[:, index].sum())
+                per_class[name]["included"] = int(included[rows].sum())
+                per_class[name]["original_unflagged_errors"] = int((rows & errors & ~flagged).sum())
+            flagged |= sizes > 1
         for index, name in enumerate(self.class_names):
             per_class[name]['unflagged_errors'] = int(((y_true == index) & errors & ~flagged).sum())
 
         results = {
+            "lesions": lesions,
+            "reliability": reliability_bins(y_true, y_pred, y_proba),
             'review': {
+                **extra,
                 'threshold': DEFAULT_THRESHOLD,
                 'low_score': sum(low_scores),
                 'disagreement': sum(disagreements),

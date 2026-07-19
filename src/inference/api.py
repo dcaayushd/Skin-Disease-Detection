@@ -13,8 +13,10 @@ from fastapi.staticfiles import StaticFiles
 from PIL import Image, ImageOps
 
 from .. import __version__
+from ..models.runtime import default_checkpoint
 from ..models.views import DEFAULT_THRESHOLD
 from .predictor import SkinDiseasePredictor
+from .quality import flatten_alpha, inspect_input
 
 WEB = Path(__file__).with_name("web")
 MAX_BYTES = 10 * 1024 * 1024
@@ -24,7 +26,7 @@ logger = logging.getLogger(__name__)
 
 
 def create_app(model_path=None, device=None, sample_dir=None, config=None):
-    path = Path(model_path or os.getenv("MODEL_PATH", "models/checkpoints/best_model.pth"))
+    path = Path(model_path or default_checkpoint())
     device = device or os.getenv("DEVICE", "auto")
     if sample_dir is None:
         sample_dir = os.getenv("SAMPLE_DIR")
@@ -88,11 +90,20 @@ def read_image(file: UploadFile):
                 raise HTTPException(413, "Image exceeds 16 megapixels.")
             if getattr(source, "is_animated", False):
                 raise HTTPException(415, "Upload a single still image.")
-            return ImageOps.exif_transpose(source).convert("RGB")
+            return flatten_alpha(ImageOps.exif_transpose(source))
     except Image.DecompressionBombError:
         raise HTTPException(413, "Image exceeds 16 megapixels.") from None
     except (ValueError, OSError, SyntaxError):
         raise HTTPException(415, "Choose a readable JPEG, PNG or WebP image.") from None
+
+
+def prepare_upload(file, predictor, check_input):
+    image = read_image(file)
+    try:
+        quality = inspect_input(image, predictor.image_size) if check_input else None
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    return image, quality
 
 
 @router.get("/", include_in_schema=False)
@@ -145,10 +156,16 @@ def predict(
     file: UploadFile = File(...),
     threshold: float = Query(DEFAULT_THRESHOLD, ge=0, le=1),
     explain: bool = False,
+    explain_all: bool = False,
+    check_input: bool = False,
     predictor=Depends(get_predictor),
 ):
-    image = read_image(file)
-    result = predictor.predict_from_pil(image, threshold=threshold, explain=explain)
+    image, quality = prepare_upload(file, predictor, check_input)
+    result = predictor.predict_from_pil(
+        image, threshold=threshold, explain=explain, explain_all=explain_all
+    )
+    if quality:
+        result["input_quality"] = quality
     return {"filename": file.filename, "result": result}
 
 
@@ -156,6 +173,7 @@ def predict(
 def predict_batch(
     files: list[UploadFile] = File(...),
     threshold: float = Query(DEFAULT_THRESHOLD, ge=0, le=1),
+    check_input: bool = False,
     predictor=Depends(get_predictor),
 ):
     if len(files) > 50:
@@ -165,13 +183,16 @@ def predict_batch(
         valid, tensors = [], []
         for i, file in enumerate(files[start : start + 16], start):
             try:
-                tensors.append(predictor.preprocess(read_image(file)))
-                valid.append(i)
+                image, quality = prepare_upload(file, predictor, check_input)
+                tensors.append(predictor.preprocess(image))
+                valid.append((i, quality))
             except HTTPException as exc:
                 results[i]["error"] = exc.detail
         if valid:
             scores = predictor.predict_tensors(torch.stack(tensors), threshold=threshold)
-            for i, result in zip(valid, scores):
+            for (i, quality), result in zip(valid, scores, strict=True):
+                if quality:
+                    result["input_quality"] = quality
                 results[i]["result"] = result
     return {"total_images": len(files), "results": results}
 

@@ -1,4 +1,14 @@
-import { $, element, icon, formatName, formatScore, checkFile, download, onDrop } from "./ui.js";
+import {
+  $,
+  element,
+  icon,
+  formatName,
+  formatScore,
+  checkFile,
+  download,
+  onDrop,
+  qualityNotes,
+} from "./ui.js";
 
 function csvCell(value) {
   let text = String(value ?? "").replace(/[\r\n\t]/g, " ");
@@ -12,7 +22,9 @@ function exportBatch(rows, model) {
     "filename",
     "top_class",
     "score",
+    "candidate_classes",
     "review_reasons",
+    "input_warnings",
     "error",
     "architecture",
     "tta",
@@ -24,7 +36,9 @@ function exportBatch(rows, model) {
     name,
     result?.class,
     result?.confidence,
+    result?.candidates?.join(" | "),
     result?.review_reasons.join(" | "),
+    result?.input_quality?.warnings.join(" | "),
     error,
     model.architecture,
     model.tta,
@@ -56,7 +70,7 @@ async function scoreChunk(rows, signal) {
   }
   if (!valid.length) return;
   try {
-    const response = await fetch("/predict_batch", { method: "POST", body, signal });
+    const response = await fetch("/predict_batch?check_input=true", { method: "POST", body, signal });
     if (!response.ok) throw Error("Could not score these images. Check the server.");
     const { results } = await response.json();
     if (signal.aborted) return;
@@ -73,7 +87,8 @@ async function scoreChunk(rows, signal) {
   }
 }
 
-const flagged = (row) => Boolean(row.result?.review_reasons.length);
+const flagged = (row) =>
+  Boolean(row.result?.review_reasons.length || row.result?.input_quality?.warnings.length);
 function batchRow(row, analyze) {
   const { file, name, sample, result, error, url } = row;
   const item = element(error ? "div" : "button");
@@ -102,12 +117,22 @@ function batchRow(row, analyze) {
   fill.style.width = result.confidence * 100 + "%";
   track.append(fill);
   score.append(track, formatScore(result.confidence));
-  const reasons = result.review_reasons.map((key) =>
-    key === "low_score" ? "Low score" : "Views differ",
-  );
+  const reasonNames = {
+    low_score: "Low score",
+    view_disagreement: "Views differ",
+    multiple_candidates: result.candidates?.length + " candidates",
+  };
+  const reasons = result.review_reasons.map((key) => reasonNames[key] || formatName(key));
+  const warnings = result.input_quality?.warnings ?? [];
+  if (warnings.length) reasons.push("Check input");
   const flag = element("span", reasons.join(" · ") || "No flag");
+  flag.title = warnings.map((key) => qualityNotes[key]).join(" ");
   flag.className = flagged(row) ? "flag marked" : "flag";
-  item.append(source, element("strong", formatName(result.class)), score, flag, icon("arrow"));
+  const prediction = element("strong", formatName(result.class));
+  if (result.candidates?.length > 1) {
+    prediction.append(element("small", "Also " + result.candidates.slice(1).map(formatName).join(", ")));
+  }
+  item.append(source, prediction, score, flag, icon("arrow"));
   item.onclick = () => {
     location.hash = "analysis";
     analyze(file, sample ? name : null);
@@ -122,15 +147,24 @@ export function setupBatch(model, samples, analyze) {
   const list = $("batch-rows"),
     progress = $("batch-progress"),
     notice = $("batch-notice");
+  const labelFilter = $("batch-label");
+  labelFilter.add(new Option(model.review_policy ? "All candidates" : "All classes", ""));
+  for (const label of model.classes) labelFilter.add(new Option(formatName(label), label));
   const filters = { all: () => true, flagged, failed: (row) => Boolean(row.error) };
   const byConfidence = (a, b) => (a.result?.confidence ?? 2) - (b.result?.confidence ?? 2);
   function render() {
+    const label = labelFilter.value;
+    const filtered = label
+      ? rows.filter((row) => row.result && (row.result.candidates ?? [row.result.class]).includes(label))
+      : rows;
     for (const btn of $("batch-filter").children) {
       const key = btn.dataset.filter;
       btn.setAttribute("aria-pressed", key === filter);
-      btn.textContent = formatName(key) + " (" + rows.filter(filters[key]).length + ")";
+      const subset = key === "failed" ? rows : filtered;
+      btn.textContent = formatName(key) + " (" + subset.filter(filters[key]).length + ")";
     }
-    const shown = rows.filter(filters[filter]);
+    const shown = (filter === "failed" ? rows : filtered).filter(filters[filter]);
+    labelFilter.disabled = filter === "failed";
     if ($("batch-order").value === "review")
       shown.sort((a, b) => Number(flagged(b)) - Number(flagged(a)) || byConfidence(a, b));
     else if ($("batch-order").value === "confidence") shown.sort(byConfidence);
@@ -144,6 +178,7 @@ export function setupBatch(model, samples, analyze) {
     rows = [];
     list.replaceChildren();
     filter = "all";
+    labelFilter.value = "";
     $("batch-order").value = "review";
     $("batch-upload").disabled = false;
     $("batch-results").hidden = notice.hidden = true;
@@ -200,6 +235,7 @@ export function setupBatch(model, samples, analyze) {
       render();
     };
   $("batch-order").onchange = render;
+  labelFilter.onchange = render;
   $("batch-clear").onclick = reset;
   $("batch-export").onclick = () => exportBatch(rows, model);
   $("batch-browse").disabled = $("batch-upload").disabled = false;

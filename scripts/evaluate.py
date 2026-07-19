@@ -1,5 +1,6 @@
 """Evaluation Script for Skin Disease Detection"""
 
+import json
 import os
 import sys
 import argparse
@@ -11,7 +12,13 @@ import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from src.data.loader import create_data_loaders
-from src.models.runtime import load_checkpoint, resolve_device
+from src.models.runtime import (
+    blend_checkpoints,
+    check_compatible,
+    load_checkpoint,
+    model_summary,
+    resolve_device,
+)
 from src.models.base import atomic_save
 from src.evaluation.calibration import calibrate
 from src.evaluation.evaluator import ModelEvaluator
@@ -26,16 +33,44 @@ def main(args):
     print(f"Using device: {device}")
 
     compare_to = getattr(args, "compare_to", None)
+    blend_with = getattr(args, "blend_with", None)
+    reference_json = getattr(args, "reference_json", None)
+    if reference_json and (not args.calibrate_to or Path(reference_json).suffix != ".json"):
+        raise ValueError("--reference-json requires a .json output path and --calibrate-to.")
+    if reference_json and any(
+        Path(path).resolve() == Path(reference_json).resolve()
+        for path in (
+            args.model,
+            args.calibrate_to,
+            compare_to,
+            blend_with,
+            Path(args.output_dir) / "evaluation_results.json",
+        )
+        if path
+    ):
+        raise ValueError("Use a separate file for the aggregate reference report.")
     if args.calibrate_to and any(
         Path(source).resolve() == Path(args.calibrate_to).resolve()
-        for source in (args.model, compare_to)
+        for source in (args.model, compare_to, blend_with)
         if source
     ):
         raise ValueError("Use a separate output path for the calibrated model.")
     model = load_checkpoint(args.model, device, config)
     validation_only = getattr(args, "validation_only", False)
+    coverage = getattr(args, "review_coverage", None)
+    if coverage is not None and not (args.calibrate_to or validation_only):
+        raise ValueError("--review-coverage requires --calibrate-to or --validation-only.")
     if validation_only and (args.calibrate_to or compare_to):
         raise ValueError("Use --validation-only without --calibrate-to or --compare-to.")
+    if blend_with:
+        if not (validation_only or args.calibrate_to):
+            raise ValueError("--blend-with requires --calibrate-to or --validation-only.")
+        if Path(args.model).resolve() == Path(blend_with).resolve():
+            raise ValueError("Choose two different checkpoints to blend.")
+        model = blend_checkpoints(
+            model, load_checkpoint(blend_with, device, config), tta=getattr(args, "tta", False)
+        )
+        print("Averaging raw logits from", model.members)
     if getattr(args, "tta", False) and not model.tta:
         if not args.calibrate_to and not validation_only:
             raise ValueError("Enabling --tta requires --calibrate-to to refit the temperature.")
@@ -51,21 +86,26 @@ def main(args):
         seed=model.seed,
     )
     if args.calibrate_to or validation_only:
-        print("Validation calibration", calibrate(model, val_loader, device))
+        if coverage is None and model.review_policy:
+            coverage = model.review_policy["target"]
+        print(
+            "Validation calibration", calibrate(model, val_loader, device, review_coverage=coverage)
+        )
+        if model.review_policy:
+            print("Validation review cutoffs", model.review_policy)
     if validation_only:
         return
 
     baseline = None
     if compare_to:
         reference = load_checkpoint(compare_to, device, config)
-        for field in ("class_names", "image_size", "mean", "std"):
-            if tuple(getattr(reference, field)) != tuple(getattr(model, field)):
-                raise ValueError(f"Paired evaluation requires the same {field}.")
+        check_compatible(model, reference)
         print("Scoring the baseline on the same test loader...")
         baseline = ModelEvaluator(reference, device, model.class_names).evaluate(
             test_loader, return_predictions=True
         )
         baseline["architecture"] = reference.architecture
+        baseline["members"] = getattr(reference, "members", None)
         baseline["tta"] = reference.tta
         baseline["epoch"] = (
             reference.initial_epoch + reference.epoch + 1 if reference.epoch is not None else None
@@ -77,12 +117,15 @@ def main(args):
     results = evaluator.evaluate(test_loader, return_predictions=True)
     results['calibration'] = model.calibration
     results['architecture'] = model.architecture
+    results["members"] = getattr(model, "members", None)
     results['tta'] = model.tta
+    results['review_policy'] = model.review_policy
     if baseline is not None:
         if baseline["labels"] != results["labels"]:
             raise ValueError("Test labels changed between evaluations.")
         results["baseline"] = {
-            key: baseline[key] for key in ("architecture", "tta", "epoch", "metrics", "per_class")
+            key: baseline[key]
+            for key in ("architecture", "members", "tta", "epoch", "metrics", "per_class")
         }
     # This loader uses sequential order, so each label aligns with its group ID.
     if hasattr(test_loader.dataset, 'group_ids'):
@@ -112,12 +155,17 @@ def main(args):
                 'val_f1_macro',
                 'temperature',
                 'calibration',
+                'review_policy',
                 'tta',
             )
         }
+        if results["members"]:
+            metadata["members"] = results["members"]
         # Keep only aggregate test metrics in the deployment artifact.
         summary = dict(
             metrics=results['metrics'],
+            lesions=results['lesions'],
+            reliability=results['reliability'],
             per_class=results['per_class'],
             confusion_matrix=results['confusion_matrix'],
             review=results['review'],
@@ -129,6 +177,12 @@ def main(args):
             dict(model_state_dict=model.cpu().state_dict(), evaluation=summary, **metadata), output
         )
         print(f"Saved calibrated checkpoint to {output}")
+        if reference_json:
+            model.evaluation = summary
+            path = Path(reference_json)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(model_summary(model), indent=2, allow_nan=False) + "\n")
+            print(f"Saved aggregate reference report to {path}")
 
     evaluator.print_results(results)
 
@@ -167,7 +221,19 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description='Evaluate Skin Disease Detection Model')
 
     parser.add_argument('--model', type=str, required=True, help='Path to model checkpoint')
+    parser.add_argument(
+        "--reference-json",
+        help="Also save aggregate metrics for the offline model details page (requires --calibrate-to)",
+    )
+    parser.add_argument(
+        '--review-coverage',
+        type=float,
+        help='Fit additional review labels on grouped validation images, e.g. 0.90',
+    )
     parser.add_argument('--compare-to', help='Score a baseline checkpoint on the same test images')
+    parser.add_argument(
+        "--blend-with", help="Average raw logits with a second checkpoint before calibration"
+    )
     parser.add_argument(
         '--tta',
         action='store_true',

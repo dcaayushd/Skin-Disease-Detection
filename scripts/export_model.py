@@ -48,11 +48,13 @@ def main(args) -> None:
         'export_path': str(output_path),
         'format': args.format,
         'architecture': getattr(model, 'architecture', config['model']['architecture']),
+        'members': getattr(model, 'members', None),
         'image_size': list(image_size),
         'classes': model.class_names,
         'mean': model.mean,
         'std': model.std,
         'temperature': model.temperature,
+        'review_policy': model.review_policy,
         'tta': model.tta,
         'output': 'logits',
     }

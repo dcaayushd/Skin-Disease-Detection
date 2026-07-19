@@ -18,6 +18,30 @@ from sklearn.metrics import (
 from .. import labels
 
 
+def reliability_bins(y_true, y_pred, probabilities, count=15):
+    """Return aggregate confidence and accuracy in each occupied equal-width bin."""
+    scores = probabilities.max(axis=1)
+    if count < 1 or not np.isfinite(scores).all() or np.any((scores < 0) | (scores > 1)):
+        raise ValueError("Expected a positive bin count and finite scores between zero and one.")
+    # Probability one belongs in the last bin.
+    bins = np.minimum((scores * count).astype(int), count - 1)
+    sizes = np.bincount(bins, minlength=count)
+    correct = np.bincount(bins, weights=(y_true == y_pred), minlength=count)
+    sums = np.bincount(bins, weights=scores, minlength=count)
+    return [
+        dict(
+            lower=float(i / count),
+            upper=float((i + 1) / count),
+            samples=int(size),
+            correct=int(correct[i]),
+            confidence=float(sums[i] / size),
+            accuracy=float(correct[i] / size),
+        )
+        for i, size in enumerate(sizes)
+        if size
+    ]
+
+
 class MetricsCalculator:
     """Calculate comprehensive classification metrics."""
 
@@ -60,13 +84,11 @@ class MetricsCalculator:
         if y_proba is not None:
             if y_proba.shape != (len(y_true), self.num_classes) or not np.isfinite(y_proba).all():
                 raise ValueError("Expected one finite score per class and sample.")
-            correct = y_pred == y_true
-            scores = y_proba.max(axis=1)
-            # Equal-width bins, including probability one in the final bin.
-            bins = np.minimum((scores * 15).astype(int), 14)
-            gaps = np.bincount(bins, weights=scores - correct)
-            metrics["ece"] = float(np.abs(gaps).sum() / len(scores))
-            target_probs = y_proba[np.arange(len(scores)), y_true]
+            bins = reliability_bins(y_true, y_pred, y_proba)
+            metrics["ece"] = sum(
+                row["samples"] * abs(row["confidence"] - row["accuracy"]) for row in bins
+            ) / len(y_true)
+            target_probs = y_proba[np.arange(len(y_true)), y_true]
             metrics["nll"] = float(-np.log(np.clip(target_probs, 1e-15, 1)).mean())
             targets = np.eye(self.num_classes)[y_true]
             metrics["brier"] = float(np.square(y_proba - targets).sum(axis=1).mean())
@@ -76,6 +98,33 @@ class MetricsCalculator:
                 metrics["auc_macro"] = float(np.mean(auc))
                 metrics["auc_weighted"] = float(np.average(auc, weights=targets.sum(axis=0)))
         return metrics
+
+    def pool_lesions(self, y_true, probabilities, groups):
+        """Give each lesion a single vote by averaging scores over its photographs.
+
+        Generic datasets may group multiple labels for a patient. A single
+        lesion-level label is undefined in that case, so omit this summary.
+        """
+        if len(groups) != len(y_true) or not all(groups):
+            raise ValueError("Expected a complete group ID per image.")
+        unique, first, inverse, counts = np.unique(
+            groups, return_index=True, return_inverse=True, return_counts=True
+        )
+        labels = y_true[first]
+        if not np.array_equal(labels[inverse], y_true):
+            return None
+        pooled = np.zeros((len(unique), self.num_classes), dtype=np.float64)
+        np.add.at(pooled, inverse, probabilities)
+        pooled /= counts[:, None]
+        predictions = pooled.argmax(axis=1)
+        return dict(
+            samples=len(unique),
+            repeated=int((counts > 1).sum()),
+            reliability=reliability_bins(labels, predictions, pooled),
+            metrics=self.calculate(labels, predictions, pooled),
+            per_class=self.calculate_per_class(labels, predictions, pooled),
+            confusion_matrix=self.get_confusion_matrix(labels, predictions).tolist(),
+        )
 
     def calculate_per_class(self, y_true, y_pred, y_proba=None):
         per_class = {}

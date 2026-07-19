@@ -1,0 +1,67 @@
+# Independent ImageNet V2 transfer experiment, evaluated on the same grouped split.
+
+project:
+  name: "Skin-Disease-Detection"
+  version: "2.0.0"
+  seed: 42
+
+data:
+  image_size: [224, 224]
+  num_classes: 7
+  mean: [0.485, 0.456, 0.406]
+  std: [0.229, 0.224, 0.225]
+
+  classes:
+    - melanoma
+    - melanocytic_nevus
+    - basal_cell_carcinoma
+    - actinic_keratosis
+    - benign_keratosis
+    - dermatofibroma
+    - vascular_lesion
+
+training:
+  batch_size: 32
+  epochs: 10
+  learning_rate: 0.00008
+  head_lr_multiplier: 10
+  one_view_per_lesion: false
+  class_weights: {inverse_power: 0.55}
+  gradient_clip_norm: 2.0
+  weight_decay: 0.0001
+  optimizer: "AdamW"
+  loss: "CrossEntropyLoss"
+
+  scheduler:
+    name: "onecycle"
+    pct_start: 0.15
+
+  early_stopping:
+    monitor: "val_f1_macro"
+    mode: "max"
+    patience: 8
+    min_delta: 0.001
+
+augmentation:
+  min_crop_area: 0.75
+  horizontal_flip: true
+  vertical_flip: true
+  quarter_turn: true
+  color_jitter: 0.1
+  random_erasing: 0.05
+
+model:
+  architecture: "resnet50"
+  pretrained: "IMAGENET1K_V2"
+  freeze_blocks: 2
+  dropout: 0.3
+
+paths:
+  data_dir: "data/grouped"
+  model_dir: "output/resnet50"
+  log_dir: "output/resnet50/logs"
+  output_dir: "output"
+
+device: "auto"
+# Use --workers 4 for parallel image decoding on supported hosts.
+num_workers: 0

@@ -14,7 +14,7 @@ import torch.nn as nn
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from src.data.loader import create_data_loaders
+from src.data.loader import create_data_loaders, split_signature
 from src.models.runtime import build_model, resolve_device
 from src.data.transforms import IMAGENET_MEAN, IMAGENET_STD
 from src.training.optimizer import get_optimizer
@@ -50,10 +50,11 @@ def create_model(config: dict, device: str, init_from=None):
         or len(data['classes']) != data['num_classes']
     ):
         raise ValueError("Expected one unique class name for each output.")
+    pretrained = settings.get('pretrained', True) if init_from is None else False
     model = build_model(
         settings['architecture'],
         data['num_classes'],
-        pretrained=init_from is None and settings.get('pretrained', True),
+        pretrained=pretrained,
         dropout=settings.get('dropout', 0.5),
     )
     model.class_names = data['classes']
@@ -69,12 +70,16 @@ def create_model(config: dict, device: str, init_from=None):
         # Start a fresh optimizer, schedule and calibration for this training stage.
         model.load_state_dict(checkpoint["model_state_dict"])
         model.initial_epoch = (checkpoint.get("initial_epoch") or 0) + checkpoint["epoch"] + 1
+    if settings.get("freeze_blocks"):
+        if not hasattr(model, "freeze_early_blocks"):
+            raise ValueError("freeze_blocks requires a ResNet architecture.")
+        model.freeze_early_blocks(settings["freeze_blocks"])
     return model.to(device)
 
 
-def training_weights(dataset, strategy):
+def training_weights(dataset, strategy, *, labels=None):
     """Use only training fold labels. No disk reads or augmentation here."""
-    counts = Counter(label for _, label in dataset.samples)
+    counts = Counter(labels if labels is not None else (label for _, label in dataset.samples))
     frequencies = torch.tensor(
         [counts[i] for i in range(len(dataset.class_names))], dtype=torch.float
     )
@@ -86,6 +91,11 @@ def training_weights(dataset, strategy):
         weights = frequencies.rsqrt()
     elif strategy == 'inverse':
         weights = frequencies.reciprocal()
+    elif isinstance(strategy, dict):
+        exponent = strategy.get("inverse_power")
+        if type(exponent) not in (int, float) or not 0 <= exponent <= 1:
+            raise ValueError("inverse_power must be between zero and one.")
+        weights = frequencies.pow(-exponent)
     else:
         weights = torch.as_tensor(strategy, dtype=torch.float)
         if (
@@ -99,13 +109,20 @@ def training_weights(dataset, strategy):
 
 def main(args):
     config = load_config(args.config)
+    resume = getattr(args, "resume", False)
     init_from = getattr(args, "init_from", None) or config["training"].get("init_from")
+    if resume:
+        # Resume the current stage without reloading its original starting weights.
+        init_from = None
+        config["model"]["pretrained"] = False
     log_dir = args.log_dir or config['paths']['log_dir']
     checkpoint_dir = args.checkpoint_dir or os.path.join(
         config['paths'].get('model_dir', 'models'), 'checkpoints'
     )
     if init_from and Path(init_from).resolve().parent == Path(checkpoint_dir).resolve():
         raise ValueError("Choose a separate --checkpoint_dir for fine-tuning.")
+    if resume and not (Path(checkpoint_dir) / "last.pth").is_file():
+        raise FileNotFoundError(f"Missing {checkpoint_dir}/last.pth for --resume.")
 
     if args.seed is not None:
         config.setdefault('project', {})['seed'] = args.seed
@@ -127,21 +144,27 @@ def main(args):
         class_names=config['data']['classes'],
         seed=seed,
         persistent_workers=True,
+        one_view_per_lesion=config['training'].get('one_view_per_lesion', False),
         mean=config['data'].get('mean', IMAGENET_MEAN),
         std=config['data'].get('std', IMAGENET_STD),
     )
 
     print(f"Train samples: {len(train_loader.dataset)}")
+    print(f"Samples per epoch: {len(train_loader.sampler)}")
     print(f"Val samples: {len(val_loader.dataset)}")
 
     print("Creating model...")
     model = create_model(config, device, init_from)
+    model.split_signature = split_signature(train_loader.dataset, val_loader.dataset)
     print(f"Parameters: {model.get_num_parameters():,}")
 
     print("Setting up training...")
     settings = config['training']
+    weight_strategy = config.get("class_weights", settings.get("class_weights"))
     weights = training_weights(
-        train_loader.dataset, config.get('class_weights', settings.get('class_weights'))
+        train_loader.dataset,
+        weight_strategy,
+        labels=getattr(train_loader.sampler, "labels", None),
     )
     criterion = nn.CrossEntropyLoss(weight=weights).to(device)
     optimizer = get_optimizer(
@@ -156,6 +179,7 @@ def main(args):
     scheduler_name = scheduler_options.pop('name', 'reduce_on_plateau')
     if scheduler_name.lower() == 'onecycle':
         scheduler_options.setdefault('total_steps', settings['epochs'] * len(train_loader))
+        scheduler_options.setdefault('max_lr', [group["lr"] for group in optimizer.param_groups])
     scheduler = get_scheduler(optimizer, scheduler_name, **scheduler_options)
 
     callbacks = get_callbacks(
@@ -175,10 +199,30 @@ def main(args):
         checkpoint_dir=checkpoint_dir,
         use_tensorboard=config['training'].get('use_tensorboard', True),
     )
+    trainer.run_settings = {
+        "training": {
+            key: value
+            for key, value in settings.items()
+            if key not in ("init_from", "epochs", "use_tensorboard")
+        },
+        "augmentation": config.get("augmentation"),
+        "dropout": model.dropout_rate,
+        "freeze_blocks": config["model"].get("freeze_blocks", 0),
+        "samples": len(train_loader.sampler),
+        "validation_images": len(val_loader.dataset),
+    }
+    if "class_weights" in config:
+        trainer.run_settings["training"]["class_weights"] = weight_strategy
+    if resume:
+        trainer.load_checkpoint(Path(checkpoint_dir) / "last.pth")
+        if trainer.current_epoch >= settings["epochs"]:
+            print(f"Already completed {trainer.current_epoch} epochs.")
+            return
 
-    print(f"\nTraining for {config['training']['epochs']} epochs...")
+    print(f"\nStarting epoch {trainer.current_epoch + 1} of {settings['epochs']}...")
     trainer.train(
         epochs=config['training']['epochs'],
+        start_epoch=trainer.current_epoch,
         gradient_clip=config['training'].get('gradient_clip_norm'),
     )
 
@@ -200,7 +244,13 @@ if __name__ == '__main__':
         '--log_dir', type=str, default=None, help='Log directory (overrides config)'
     )
     parser.add_argument('--checkpoint_dir', type=str, default=None, help='Checkpoint directory')
-    parser.add_argument('--init-from', help='Fine-tune saved weights with a fresh optimizer')
+    stage = parser.add_mutually_exclusive_group()
+    stage.add_argument('--init-from', help='Fine-tune saved weights with a fresh optimizer')
+    stage.add_argument(
+        '--resume',
+        action='store_true',
+        help='Resume from last.pth in the configured checkpoint directory',
+    )
     parser.add_argument(
         '--workers',
         type=int,

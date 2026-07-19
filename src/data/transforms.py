@@ -75,6 +75,12 @@ def get_train_transforms(
     if config.get('vertical_flip', False):
         transform_list.append(transforms.RandomVerticalFlip(p=0.5))
 
+    if config.get('quarter_turn', False):
+        if image_size[0] != image_size[1]:
+            raise ValueError("quarter_turn requires a square input.")
+        # Combined with independent flips this samples all eight square symmetries.
+        transform_list.append(transforms.RandomApply([transforms.RandomRotation((90, 90))], p=0.5))
+
     if config.get('rotation', 0) > 0:
         transform_list.append(
             transforms.RandomRotation(degrees=config['rotation'])

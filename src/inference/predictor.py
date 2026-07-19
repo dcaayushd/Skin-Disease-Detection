@@ -10,8 +10,10 @@ from PIL import Image, ImageOps
 from ..data.dataset import SkinDiseaseDataset
 from ..data.transforms import get_transforms
 from ..models.attribution import explain_views
+from ..models.review import candidate_mask
 from ..models.views import DEFAULT_THRESHOLD, score_views, view_logits
-from ..models.runtime import load_checkpoint, resolve_device
+from ..models.runtime import load_checkpoint, model_summary, resolve_device
+from .quality import flatten_alpha
 
 
 def _threshold(value):
@@ -50,7 +52,7 @@ class SkinDiseasePredictor:
         self.transform = get_transforms(self.image_size, "test", self.model.mean, self.model.std)
 
     def preprocess(self, image):
-        return self.transform(ImageOps.exif_transpose(image).convert("RGB"))
+        return self.transform(flatten_alpha(ImageOps.exif_transpose(image)))
 
     def preprocess_path(self, path):
         with Image.open(path) as image:
@@ -68,14 +70,25 @@ class SkinDiseasePredictor:
             results.extend(self.predict_tensors(torch.stack(tensors), threshold=threshold))
         return results
 
-    def predict_from_pil(self, image, *, threshold=None, explain=False):
+    def predict_from_pil(self, image, *, threshold=None, explain=False, explain_all=False):
         tensor = self.preprocess(image)
-        if not explain:
+        if not (explain or explain_all):
             return self.predict_from_tensor(tensor, threshold=threshold)
         with self._lock:
-            views, cam = explain_views(self.model, tensor.unsqueeze(0).to(self.device))
+            views, cam = explain_views(
+                self.model, tensor.unsqueeze(0).to(self.device), all_classes=explain_all
+            )
         result = self._scores(views, threshold)[0]
-        result["heatmap"] = (cam * 255).round().byte().tolist() if cam.max() > 0 else None
+
+        def encode(grid):
+            pixels = (grid * 255).round().byte()
+            return pixels.tolist() if pixels.any() else None
+
+        if explain_all:
+            result["heatmaps"] = dict(zip(self.class_names, map(encode, cam)))
+            result["heatmap"] = result["heatmaps"][result["class"]]
+        else:
+            result["heatmap"] = encode(cam)
         return result
 
     def predict_from_tensor(self, tensor, *, threshold=None):
@@ -97,6 +110,8 @@ class SkinDiseasePredictor:
     def _scores(self, views, threshold):
         cutoff = self.threshold if threshold is None else _threshold(threshold)
         probabilities, votes, low, disagreement = score_views(views, self.model.temperature, cutoff)
+        policy = self.model.review_policy
+        mask = candidate_mask(probabilities, policy) if policy else None
         results = []
         for i, row in enumerate(probabilities):
             index = int(row.argmax())
@@ -106,6 +121,15 @@ class SkinDiseasePredictor:
                 reasons.append("low_score")
             if disagreement[i]:
                 reasons.append("view_disagreement")
+            candidates = [self.class_names[index]]
+            if mask is not None:
+                candidates.extend(
+                    self.class_names[j]
+                    for j in row.argsort(descending=True).tolist()
+                    if j != index and mask[i, j]
+                )
+                if len(candidates) > 1:
+                    reasons.append("multiple_candidates")
             results.append(
                 {
                     "class": self.class_names[index],
@@ -117,6 +141,7 @@ class SkinDiseasePredictor:
                     "threshold_met": not bool(low[i]),
                     "view_predictions": [self.class_names[v] for v in votes[i].tolist()],
                     "review_reasons": reasons,
+                    "candidates": candidates,
                 }
             )
         return results
@@ -142,21 +167,7 @@ class SkinDiseasePredictor:
         self.threshold = _threshold(threshold)
 
     def get_model_info(self):
-        model = self.model
-        return {
-            "architecture": model.architecture,
-            "num_classes": self.num_classes,
-            "classes": self.class_names,
-            "device": self.device,
-            "image_size": self.image_size,
-            "parameters": model.get_num_parameters(),
-            "temperature": model.temperature,
-            "tta": model.tta,
-            "calibration": model.calibration,
-            "evaluation": model.evaluation,
-            "epoch": model.initial_epoch + model.epoch + 1 if model.epoch is not None else None,
-            "val_f1_macro": model.val_f1_macro,
-        }
+        return dict(model_summary(self.model), device=self.device)
 
 
 class BatchPredictor:

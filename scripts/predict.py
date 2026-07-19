@@ -8,6 +8,7 @@ from pathlib import Path
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from src.inference.predictor import load_predictor_from_config
+from src.models.runtime import default_checkpoint
 
 
 def predict_image(predictor, image):
@@ -25,6 +26,8 @@ def predict_image(predictor, image):
     if result['review_reasons']:
         reasons = ", ".join(reason.replace("_", " ") for reason in result['review_reasons'])
         output += f"**Review flags:** {reasons}\n\n"
+    if len(result["candidates"]) > 1:
+        output += "**Additional candidates:** " + ", ".join(result["candidates"][1:]) + "\n\n"
     output += "**All Probabilities:**\n"
 
     for cls, prob in sorted_probs:
@@ -40,7 +43,7 @@ def create_demo(model_path: str, config_path: str = 'configs/default.yaml', devi
         import gradio as gr
     except ImportError as exc:
         raise RuntimeError(
-            "Gradio is required for --demo. Install it with `pip install gradio`."
+            "Gradio is required for --gradio. Install it with `pip install gradio`."
         ) from exc
 
     print("Loading model...")
@@ -89,6 +92,8 @@ def main(args):
             print(f"Confidence: {result['confidence']:.2%}")
             if result['review_reasons']:
                 print("Review flags:", ", ".join(result['review_reasons']))
+            if len(result["candidates"]) > 1:
+                print("Additional candidates:", ", ".join(result["candidates"][1:]))
             print("\nAll probabilities:")
             for cls, prob in sorted(
                 result['probabilities'].items(), key=lambda x: x[1], reverse=True
@@ -117,8 +122,8 @@ if __name__ == '__main__':
     parser.add_argument(
         '--model',
         type=str,
-        default='models/checkpoints/best_model.pth',
-        help='Path to model checkpoint',
+        default=default_checkpoint(),
+        help='Path to a checkpoint (defaults to MODEL_PATH or a local trained model)',
     )
     parser.add_argument(
         '--config', type=str, default='configs/default.yaml', help='Path to config file'

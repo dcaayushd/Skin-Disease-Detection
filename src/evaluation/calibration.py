@@ -4,8 +4,9 @@ import numpy as np
 import torch
 from scipy.optimize import minimize_scalar
 from scipy.special import logsumexp
-from sklearn.metrics import f1_score
+from sklearn.metrics import f1_score, recall_score
 
+from ..models.review import fit_review_policy
 from ..models.views import view_logits
 
 
@@ -31,7 +32,7 @@ def fit_temperature(logits, labels):
 
 
 @torch.inference_mode()
-def calibrate(model, val_loader, device):
+def calibrate(model, val_loader, device, *, review_coverage=None):
     model.eval()
     logits, targets = [], []
     for images, labels in val_loader:
@@ -54,4 +55,21 @@ def calibrate(model, val_loader, device):
             )
         )
     model.temperature = model.calibration["temperature"]
+    recalls = recall_score(
+        labels, scores.argmax(1), labels=range(scores.shape[1]), average=None, zero_division=0
+    )
+    model.calibration["recall_macro"] = float(recalls.mean())
+    model.calibration["recall"] = dict(zip(model.class_names, recalls.tolist()))
+    model.review_policy = None
+    if review_coverage is not None:
+        if not isinstance(val_loader.sampler, torch.utils.data.SequentialSampler):
+            raise ValueError("Review calibration requires sequential validation images.")
+        probabilities = torch.softmax(torch.from_numpy(scores) / model.temperature, dim=1)
+        model.review_policy = fit_review_policy(
+            probabilities.numpy(),
+            labels,
+            getattr(val_loader.dataset, "group_ids", None),
+            model.class_names,
+            review_coverage,
+        )
     return model.calibration

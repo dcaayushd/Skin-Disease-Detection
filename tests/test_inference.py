@@ -1,6 +1,7 @@
 """Integration tests using a small real checkpoint, no dataset or downloads."""
 
 import io
+import json
 from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 
@@ -12,7 +13,8 @@ from PIL import Image
 from src.inference import api
 from src.inference.predictor import BatchPredictor, SkinDiseasePredictor
 from src.models.attribution import grad_cam
-from src.models.runtime import build_model, load_checkpoint
+from src.models.review import validate_policy
+from src.models.runtime import build_model, default_checkpoint, load_checkpoint
 
 
 @pytest.fixture
@@ -56,7 +58,66 @@ def test_unavailable_model_and_assets(tmp_path, upload):
         assert client.post("/predict", files={"file": upload}).status_code == 503
         assert "DermaLens" in client.get("/", headers={"Accept": "text/html"}).text
         assert client.get("/assets/app.js").is_success
+        reference = client.get("/assets/reference.json").json()
+        assert "device" not in reference
+        assert (
+            not {"labels", "predictions", "probabilities", "flagged"}
+            & reference["evaluation"].keys()
+        )
+        assert client.get("/model_info").status_code == 503
         assert "/predict" in client.get("/").json()["endpoints"]
+
+
+def test_default_prefers_calibrated_artifacts_and_respects_explicit_path(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("MODEL_PATH", raising=False)
+    root = tmp_path / "models" / "checkpoints"
+    root.mkdir(parents=True)
+    for name in ("best_model.pth", "calibrated.pth", "review.pth", "study.pth"):
+        (root / name).touch()
+        assert default_checkpoint() == "models/checkpoints/" + name
+    monkeypatch.setenv("MODEL_PATH", "missing.pth")
+    assert default_checkpoint() == "missing.pth"
+
+
+def test_reference_report_reconciles_counts_without_individual_records():
+    reference = json.loads((api.WEB / "reference.json").read_text())
+    validate_policy(reference["review_policy"], reference["classes"])
+    report = reference["evaluation"]
+    assert report["intervals"]["groups"] == report["lesions"]["samples"]
+    assert (
+        sum(reference["review_policy"]["validation_lesions"].values())
+        <= reference["calibration"]["samples"]
+    )
+    for summary in (report, report["lesions"]):
+        assert (
+            not {"labels", "predictions", "filenames", "group_ids", "probabilities"}
+            & summary.keys()
+        )
+        matrix = summary["confusion_matrix"]
+        assert len(matrix) == reference["num_classes"]
+        for index, name in enumerate(reference["classes"]):
+            stats = summary["per_class"][name]
+            assert sum(matrix[index]) == stats["support"]
+            assert matrix[index][index] == stats["true_positives"]
+        bins = summary["reliability"]
+        assert sum(row["samples"] for row in bins) == summary["samples"]
+        correct = sum(row["correct"] for row in bins)
+        assert correct == sum(row[i] for i, row in enumerate(matrix))
+        assert correct / summary["samples"] == pytest.approx(summary["metrics"]["accuracy"])
+    errors = sum(m["false_negatives"] for m in report["per_class"].values())
+    review = report["review"]
+    assert review["flagged_errors"] + review["unflagged_errors"] == errors
+    assert review["original_flagged"] <= review["flagged"] <= report["samples"]
+    assert review["original_flagged_errors"] <= review["flagged_errors"]
+    classes = report["per_class"].values()
+    assert sum(m["candidate_count"] for m in classes) == pytest.approx(
+        report["samples"] * review["average_size"]
+    )
+    assert sum(m["included"] for m in classes) == pytest.approx(
+        report["samples"] * review["label_coverage"]
+    )
+    assert all(m["true_positives"] <= m["included"] <= m["candidate_count"] for m in classes)
 
 
 def test_checkpoint_metadata_and_calibrated_tensor_inference(checkpoint, upload):
@@ -186,3 +247,60 @@ def test_four_view_batch_and_explanation_use_the_same_scores(checkpoint, upload)
             assert batch["probabilities"] == pytest.approx(result["probabilities"])
             assert batch["view_predictions"] == result["view_predictions"]
             assert batch["review_reasons"] == result["review_reasons"]
+
+
+def _png(image):
+    stream = io.BytesIO()
+    image.save(stream, format="PNG")
+    return ("capture.png", stream.getvalue(), "image/png")
+
+
+def test_input_check_stops_empty_images_and_never_scores_hidden_pixels(client, upload):
+    transparent = Image.new("RGBA", (48, 48), (255, 0, 0, 0))
+    transparent.putpixel((6, 6), (0, 255, 0, 0))
+    model = client.app.state.predictor.model
+    with patch.object(model, "forward", wraps=model.forward) as forward:
+        for bad in [upload, _png(transparent)]:
+            response = client.post("/predict?check_input=true", files={"file": bad})
+            assert response.status_code == 422
+            assert "no visible variation" in response.json()["detail"]
+        assert forward.call_count == 0
+
+
+def test_technical_warnings_and_batch_errors(client, upload):
+    source = Image.new("RGB", (90, 18), (120, 120, 120))
+    source.paste((125, 125, 125), (20, 0, 70, 18))
+    image = _png(source)
+    single = client.post(
+        "/predict?check_input=true&explain_all=true", files={"file": image}
+    ).json()["result"]
+    assert set(single["heatmaps"]) == set(single["probabilities"])
+    assert single["heatmap"] == single["heatmaps"][single["class"]]
+    assert single["input_quality"]["warnings"] == ["upscaled", "aspect_ratio", "low_contrast"]
+    rows = client.post(
+        "/predict_batch?check_input=true",
+        files=[("files", upload), ("files", image), ("files", upload)],
+    ).json()["results"]
+    assert "error" in rows[0] and "error" in rows[2]
+    assert rows[1]["result"]["input_quality"] == single["input_quality"]
+    assert "heatmaps" not in rows[1]["result"]
+
+
+def test_multi_candidate_policy_is_shared_by_batch_and_single_api(checkpoint, upload):
+    state = torch.load(checkpoint, weights_only=True)
+    policy = dict(
+        cutoffs={"test_x": 0.0, "test_y": 0.0},
+        target=0.9,
+        validation_lesions={"test_x": 5, "test_y": 4},
+    )
+    torch.save({**state, "review_policy": policy}, checkpoint)
+    with TestClient(api.create_app(checkpoint, device="cpu", sample_dir=False)) as service:
+        single = service.post("/predict?threshold=0", files={"file": upload}).json()["result"]
+        row = service.post("/predict_batch?threshold=0", files=[("files", upload)]).json()[
+            "results"
+        ][0]["result"]
+        assert row == single
+        assert single["class"] == single["candidates"][0]
+        assert len(single["candidates"]) == 2
+        assert single["review_reasons"] == ["multiple_candidates"]
+        assert service.get("/model_info").json()["review_policy"] == policy

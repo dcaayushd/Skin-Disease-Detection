@@ -21,7 +21,7 @@ class EnsembleModel(BaseModel):
 
         Args:
             models: List of trained models
-            strategy: 'voting', 'averaging', or 'weighted'
+            strategy: 'voting', 'averaging', 'weighted', or 'mean_logits'
             weights: Weights for weighted averaging (optional)
         """
         super().__init__(num_classes=7, dropout=0.0)
@@ -54,6 +54,10 @@ class EnsembleModel(BaseModel):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Forward pass through ensemble."""
+        if self.strategy == "mean_logits":
+            # Fit a single temperature to this combined score. Preserve gradients
+            # for maps of the actual ensemble decision.
+            return self._average([member(x) for member in self.models])
         outputs = []
 
         for model in self.models:
@@ -111,6 +115,13 @@ class EnsembleModel(BaseModel):
 
     def predict_proba(self, x: torch.Tensor) -> torch.Tensor:
         """Get probability predictions from ensemble."""
+        if self.strategy == "mean_logits":
+            from .views import view_logits
+
+            self.eval()
+            with torch.inference_mode():
+                logits = view_logits(self, x).mean(0)
+                return F.softmax(logits / getattr(self, "temperature", 1.0), dim=1)
         outputs = []
         for model in self.models:
             model.eval()
