@@ -6,6 +6,8 @@ DermaLens is a local research workspace for seven-class classification of dermos
 
 On 1,502 internal test photos, the two-model blend reached **86.09% accuracy** and **0.730 macro F1**, up from 84.95% and 0.714. Melanoma recall fell from 59.9% to 57.5%. The paired 95% intervals for these changes include zero. The new review rules flagged 570 images, capturing 180 of 209 errors. Ten melanoma misses went unflagged.
 
+A separate [image fusion experiment](docs/FUSION.md) reached **87.08% per photo** and **90.17% per lesion** with 0.770 per-photo macro F1. Melanoma recall stayed at 57.5% per photo. The command-line model can combine multiple photos of the same lesion. The web interface still uses the two-model blend shown below.
+
 [![DermaLens model details with the reference run’s test metrics and class breakdown](docs/model-details.png)](docs/MODEL_CARD.md)
 
 ## Start the workspace
