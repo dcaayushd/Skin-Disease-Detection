@@ -1,12 +1,12 @@
 # Image and context experiment
 
-This optional command-line classifier uses the same seven classes as the web demo. It needs a trained four-view study checkpoint, the original lesion-disjoint split and about 330 MB for a generic DINOv2 ViT-B/14 encoder. The first fit downloads pretrained weights through timm. Later predictions use local files. The web demo continues to serve its existing checkpoint.
+This optional command-line classifier uses the same seven classes as the web demo. It needs a trained four-view study checkpoint, the original lesion-disjoint split and about 330 MB for a generic DINOv2 ViT-B/14 encoder. The first fit downloads pretrained weights through timm. Later predictions use local files. The [balanced web model](../README.md#reproduce-the-class-balanced-web-model) reuses the image heads with four orientations and separate validation calibration.
 
 ## Held-out HAM10000 results
 
 | Model | Validation accuracy | Test photos correct | Test accuracy | Macro F1 | Melanoma recall | Lesion accuracy |
 |---|---:|---:|---:|---:|---:|---:|
-| Current web model | 84.95% | 1,293 / 1,502 | 86.09% | 0.730 | 96 / 167 (57.5%) | 89.28% |
+| Previous web model | 84.95% | 1,293 / 1,502 | 86.09% | 0.730 | 96 / 167 (57.5%) | 89.28% |
 | Fusion, image only | 86.48% | 1,308 / 1,502 | 87.08% | 0.770 | 96 / 167 (57.5%) | 90.17% |
 | Fusion, image and context | 86.82% | 1,312 / 1,502 | 87.35% | 0.770 | 93 / 167 (55.7%) | 89.81% |
 

@@ -4,9 +4,9 @@ DermaLens is a local research workspace for seven-class classification of dermos
 
 **Research use only.** The classifier assigns scores even to unrelated images. A prediction cannot diagnose or exclude a condition. Check the [model card](docs/MODEL_CARD.md) for the measured error rates and limitations of the reference run.
 
-On 1,502 internal test photos, the two-model blend reached **86.09% accuracy** and **0.730 macro F1**, up from 84.95% and 0.714. Melanoma recall fell from 59.9% to 57.5%. The paired 95% intervals for these changes include zero. The new review rules flagged 570 images, capturing 180 of 209 errors. Ten melanoma misses went unflagged.
+The class-balanced web model identified **117 of 167 melanoma photos** on the internal test set, up from 96. Mean recall across seven classes rose from 71.0% to **76.9%**, and macro F1 rose from 0.730 to **0.753**. Overall accuracy fell from 86.09% to **85.49%** across 1,502 photos. The model missed more nevi, basal cell carcinomas and benign keratoses. It produced 82 false melanoma predictions, up from 44.
 
-A separate [image fusion experiment](docs/FUSION.md) reached **87.08% per photo** and **90.17% per lesion** with 0.770 per-photo macro F1. Melanoma recall stayed at 57.5% per photo. The command-line model can combine multiple photos of the same lesion. The web interface still uses the two-model blend shown below.
+The review rules flagged 673 photos, catching 201 of 218 errors. Three melanoma misses went unflagged. See the [per-class comparison](docs/MODEL_CARD.md#class-balanced-image-model) and the [earlier image and context experiment](docs/FUSION.md).
 
 [![DermaLens model details with the reference run’s test metrics and class breakdown](docs/model-details.png)](docs/MODEL_CARD.md)
 
@@ -28,7 +28,7 @@ python scripts/predict.py --demo
 
 **Without weights**, open **Model details** for a saved, interactive report of the HAM10000 reference run. Switch between per-image and per-lesion results, inspect errors in the confusion matrix and compare mean scores with observed accuracy. The app labels the reference report and leaves predictions offline.
 
-**With weights**, pass `--model path/to/checkpoint.pth` or set `MODEL_PATH`. Otherwise the app looks under `models/checkpoints/` for `study.pth`, `review.pth`, `calibrated.pth` and `best_model.pth` in that order. The app binds to loopback. It can load seven examples from the prepared test directory. Use `--no-samples` for a blank viewer.
+**With weights**, pass `--model path/to/checkpoint.pth` or set `MODEL_PATH`. Otherwise the app looks under `models/checkpoints/` for `balanced.pth`, `study.pth`, `review.pth`, `calibrated.pth` and `best_model.pth` in that order. The app binds to loopback. It can load seven examples from the prepared test directory. Use `--no-samples` for a blank viewer.
 
 - **Analysis** accepts JPEG, PNG and WebP files. It flags low resolution, low contrast and large aspect ratio changes. Uniform inputs are rejected. These checks cannot verify that an image belongs to a supported class.
 - **Grad-CAM** shows each available class map. Pick a score, adjust opacity or drag the **Split** divider to inspect the original alongside the overlay. Zoom and pan together. Map colors are scaled separately and do not define a lesion boundary.
@@ -101,7 +101,7 @@ python scripts/evaluate.py --model "$R50" --blend-with "$R18" --validation-only 
 
 The blend averages the two models’ raw logits and fits one temperature. `--review-coverage 0.90` targets inclusion of each class on at least 90% of that class’s validation lesions, using the lowest true-class score across each lesion’s photos. It provides no guarantee on new data. The [model card](docs/MODEL_CARD.md) records the selection and its trade-offs.
 
-The reference run selected the equal blend for its higher validation macro F1 and lower log loss. The full command below compares it with the previous four-view ResNet-18. You can omit `--compare-to` if you have no baseline checkpoint.
+The earlier two-model run selected the equal blend for its higher validation macro F1 and lower log loss. The full command below compares it with the previous four-view ResNet-18. You can omit `--compare-to` if you have no baseline checkpoint.
 
 ```bash
 python scripts/evaluate.py --model "$R50" --blend-with "$R18" --tta \
@@ -113,7 +113,25 @@ python scripts/predict.py --demo --model models/checkpoints/study.pth
 
 `study.pth` contains both models, their input settings, the shared temperature, the candidate cutoffs and aggregate test results. It can run without either source checkpoint. This configuration processes four orientations through each of two networks, so it takes more memory and time than a single model. For a smaller deployment, retain the ResNet-18 checkpoint. Use `--reference-json` to generate a separate aggregate report. The bundled offline copy is at `src/inference/web/reference.json`. Keep the full per-image evaluation file outside the web directory.
 
+## Reproduce the class-balanced web model
+
+After creating `study.pth`, run the following from the repository root with the original grouped dataset. Fitting downloads generic transformer weights on the first run. The resulting web checkpoint is self-contained and needs timm installed. It uses images only.
+
+```bash
+python scripts/fusion.py fit
+python scripts/balance.py
+python scripts/evaluate.py --model output/accuracy/balanced-val.pth --reuse-calibration \
+  --compare-to models/checkpoints/study.pth --data_dir data/grouped --batch_size 8 \
+  --calibrate-to models/checkpoints/balanced.pth --output_dir output/balanced \
+  --reference-json output/balanced/reference.json --no-plots
+python scripts/predict.py --demo --model models/checkpoints/balanced.pth
+```
+
+The balance step fits class adjustments, temperature and review cutoffs on validation photos. The evaluation step keeps them fixed and attaches the test report. The app can also open the bundled report without weights.
+
 ## Run inference and export
+
+The examples below use the smaller two-model checkpoint. For the class-balanced version set `MODEL=models/checkpoints/balanced.pth`.
 
 ```bash
 MODEL=models/checkpoints/study.pth

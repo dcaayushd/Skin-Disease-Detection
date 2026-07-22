@@ -73,7 +73,7 @@ def test_default_prefers_calibrated_artifacts_and_respects_explicit_path(tmp_pat
     monkeypatch.delenv("MODEL_PATH", raising=False)
     root = tmp_path / "models" / "checkpoints"
     root.mkdir(parents=True)
-    for name in ("best_model.pth", "calibrated.pth", "review.pth", "study.pth"):
+    for name in ("best_model.pth", "calibrated.pth", "review.pth", "study.pth", "balanced.pth"):
         (root / name).touch()
         assert default_checkpoint() == "models/checkpoints/" + name
     monkeypatch.setenv("MODEL_PATH", "missing.pth")

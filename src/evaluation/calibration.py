@@ -40,6 +40,11 @@ def calibrate(model, val_loader, device, *, review_coverage=None):
         targets.append(labels)
     views = torch.cat(logits, dim=1).numpy()
     labels = torch.cat(targets).numpy()
+    return calibrate_views(model, val_loader, views, labels, review_coverage=review_coverage)
+
+
+def calibrate_views(model, val_loader, views, labels, *, review_coverage=None):
+    """Calibrate precomputed logits from the same ordered validation loader."""
     scores = views.mean(axis=0)
     model.calibration = fit_temperature(scores, labels)
     if len(views) > 1:

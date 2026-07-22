@@ -18,7 +18,7 @@ def default_checkpoint():
     if os.getenv("MODEL_PATH"):
         return os.environ["MODEL_PATH"]
     root = Path("models/checkpoints")
-    for name in ("study.pth", "review.pth", "calibrated.pth"):
+    for name in ("balanced.pth", "study.pth", "review.pth", "calibrated.pth"):
         if (root / name).is_file():
             return str(root / name)
     return str(root / "best_model.pth")
@@ -77,7 +77,10 @@ def check_compatible(first, second):
 def blend_checkpoints(first, second, *, tta=False):
     """Build a two-model arithmetic mean for fresh validation calibration."""
     check_compatible(first, second)
-    if any(isinstance(member, EnsembleModel) for member in (first, second)):
+    if any(
+        getattr(member, "members", None) or isinstance(member, EnsembleModel)
+        for member in (first, second)
+    ):
         raise ValueError("Use two individual checkpoints for a blend.")
     if first.tta != second.tta and not tta:
         raise ValueError("View settings differ. Use --tta to enable four views for both.")
@@ -113,7 +116,19 @@ def load_checkpoint(path, device="auto", config=None):
     count = checkpoint.get("num_classes") or data.get("num_classes", len(classes))
     if count != len(classes) or len(set(classes)) != count:
         raise ValueError("Checkpoint class count and label names disagree.")
-    if architecture == "ensemble":
+    if architecture == "balanced_fusion":
+        from .balanced import BalancedFusion
+
+        members = checkpoint.get("members")
+        if (
+            count != 7 or not isinstance(members, list) or len(members) != 3
+            or not all(isinstance(m, dict) and isinstance(m.get("architecture"), str) for m in members)
+            or not checkpoint.get("tta")
+        ):
+            raise ValueError("Expected a seven-class, four-view fusion checkpoint.")
+        model = BalancedFusion([build_model(m["architecture"], count) for m in members[:2]])
+        model.members = members
+    elif architecture == "ensemble":
         members = checkpoint.get("members")
         if (
             not isinstance(members, list)
@@ -154,4 +169,6 @@ def load_checkpoint(path, device="auto", config=None):
     model.val_f1_macro = checkpoint.get("val_f1_macro")
     if not 0 < model.temperature < float("inf"):
         raise ValueError("Invalid temperature in checkpoint.")
+    if architecture == "balanced_fusion" and resolve_device(device) in ("cuda", "mps"):
+        model.models[2].half()
     return model.to(resolve_device(device)).eval()

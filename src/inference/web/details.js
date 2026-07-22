@@ -236,7 +236,7 @@ export function modelDetails(model, reference = false) {
     details.append(banner);
     $("model-name").textContent = "View reference report";
   } else {
-    $("model-name").textContent = name;
+    $("model-name").textContent = model.architecture === "balanced_fusion" ? "Balanced fusion" : name;
   }
   $("model-name").hidden = false;
   stats(details, [
@@ -254,7 +254,9 @@ export function modelDetails(model, reference = false) {
     details.append(
       element(
         "p",
-        "The ensemble averages logits from " + names.join(" and ") + " before temperature scaling.",
+        model.architecture === "balanced_fusion"
+          ? "Four views per image. The model combines " + names.join(", ") + " using validation weights and class-specific adjustments."
+          : "The ensemble averages logits from " + names.join(" and ") + " before temperature scaling.",
       ),
     );
   }
@@ -313,6 +315,7 @@ function renderResults(details, model, pooled) {
   stats(details, [
     ["Test " + unit, evaluation.samples.toLocaleString()],
     ["Accuracy", (evaluation.metrics.accuracy * 100).toFixed(2) + "%"],
+    ["Mean class recall", formatScore(evaluation.metrics.recall_macro)],
     ["Macro F1", evaluation.metrics.f1_macro.toFixed(3)],
     ["Calibration error", (evaluation.metrics.ece * 100).toFixed(2) + "%"],
   ]);
@@ -362,7 +365,7 @@ function renderResults(details, model, pooled) {
     table = element("table"),
     header = element("tr");
   scroll.className = "table-scroll class-metrics";
-  const headings = ["Class", formatName(unit), "Precision", "Recall", "Specificity", "F1"];
+  const headings = ["Class", "Correct / total", "Missed", "False positives", "Precision", "Recall", "Specificity", "F1"];
   table.setAttribute("aria-label", "Test performance by class");
   for (const text of headings) header.append(element("th", text));
   table.append(header);
@@ -370,7 +373,9 @@ function renderResults(details, model, pooled) {
     const row = element("tr");
     const values = [
       formatName(key),
-      m.support,
+      m.true_positives + " / " + m.support,
+      m.false_negatives,
+      m.false_positives,
       formatScore(m.precision),
       formatScore(m.recall),
       formatScore(m.specificity),

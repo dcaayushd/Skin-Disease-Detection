@@ -1,8 +1,38 @@
 # Model card · DermaLens on HAM10000
 
-DermaLens ranks seven dataset classes for dermoscopic images. The reference model combines ResNet-50 and ResNet-18. This is a research experiment with no external clinical validation. A high score cannot rule out other conditions, verify the input type or establish a diagnosis.
+DermaLens ranks seven dataset classes for dermoscopic images. It has no external clinical validation and cannot establish a diagnosis. A high score can also occur on unrelated inputs.
 
-**Key limitation.** The blend ranked melanoma first on 96 of 167 melanoma images, four fewer than the previous ResNet-18. Of the 71 misses, 48 were classified as melanocytic nevus, 18 as benign keratosis, three as actinic keratosis and two as basal cell carcinoma. Ten misses raised no review flag.
+## Class-balanced image model
+
+On the same 1,502 test photographs, the balanced model found 21 more melanomas, seven more actinic keratoses and six more dermatofibromas. It missed 20 additional nevi, seven additional basal cell carcinomas and 16 additional benign keratoses. Vascular lesion recall held at 21 of 21. Melanoma false positives rose from 44 to 82.
+
+| Class | Previous correct | New correct | Recall | Misses | False positives | Precision | Unflagged misses |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Melanoma | 96 / 167 | 117 / 167 | 70.1% | 50 | 82 | 58.8% | 3 |
+| Melanocytic nevus | 957 / 1006 | 937 / 1006 | 93.1% | 69 | 56 | 94.4% | 12 |
+| Basal cell carcinoma | 64 / 77 | 57 / 77 | 74.0% | 20 | 13 | 81.4% | 0 |
+| Actinic keratosis | 21 / 49 | 28 / 49 | 57.1% | 21 | 21 | 57.1% | 1 |
+| Benign keratosis | 127 / 165 | 111 / 165 | 67.3% | 54 | 35 | 76.0% | 1 |
+| Dermatofibroma | 7 / 17 | 13 / 17 | 76.5% | 4 | 11 | 54.2% | 0 |
+| Vascular lesion | 21 / 21 | 21 / 21 | 100.0% | 0 | 0 | 100.0% | 0 |
+
+Mean class recall rose from 70.96% to 76.87% and macro F1 rose from 0.730 to 0.753. Per-photo accuracy fell from 86.09% to 85.49% (1,284 correct). The paired 95% bootstrap interval for the accuracy change spans −2.11 to +0.99 percentage points. Melanoma recall rose by 12.6 points (paired interval +6.4 to +20.4). Per-lesion accuracy was 88.83%.
+
+Review flags covered 673 photos and caught 201 of 218 errors. Of the remaining 829 photos, 17 were wrong, including three melanoma misses. The previous model flagged 570 photos and left 29 errors unflagged. These review statistics include a change in the validation coverage target from 90% to 95%. They cannot be attributed solely to the new classifier.
+
+### Selection and limitations
+
+The model combines four orientations of each image from ResNet-50, ResNet-18 and DINOv2 ViT-B/14. Four small classifiers learned the mapping from frozen transformer features on 7,011 training photos. It uses no patient metadata. The DINOv2 pretraining corpus has not been independently checked for overlap.
+
+On 1,502 validation photos, the search varied the mix of the original ResNets and the three-encoder model. It adjusted class scores in quarter-point steps and favored mean recall, macro F1 and recall of the weakest class. A setting could lose at most one percentage point of validation accuracy relative to the original ResNet blend. It also had to match or exceed the old validation macro F1 and minimum recall. These constraints apply to aggregate metrics. Individual classes can lose recall or precision.
+
+Validation accuracy was 85.82%, mean recall was 74.8% and macro F1 was 0.747. The same validation set was used for selection, temperature scaling and review cutoffs. The cutoffs target inclusion of the true label for all photos of 95% of validation lesions per class. A review flag does not correct a prediction.
+
+The evaluation uses the same internal test split as earlier experiments. Settings were fixed before scoring this model, but earlier results were known. Rare-class estimates are uncertain. One error changes recall by 5.9 percentage points for dermatofibroma. The [aggregate report](../src/inference/web/reference.json) includes paired bootstrap intervals across lesions. See the [reproduction steps](../README.md#reproduce-the-class-balanced-web-model).
+
+## Earlier two-ResNet model
+
+**Previous limitation.** The blend ranked melanoma first on 96 of 167 melanoma images, four fewer than the previous ResNet-18. Of the 71 misses, 48 were classified as melanocytic nevus, 18 as benign keratosis, three as actinic keratosis and two as basal cell carcinoma. Ten misses raised no review flag.
 
 ## Selection on validation data
 
@@ -65,8 +95,6 @@ The cutoffs target 90% of validation lesions within each class. A lesion contrib
 ### One vote per lesion
 
 The per-lesion report averages calibrated probabilities for photos sharing a lesion ID. The top class matched 999 of 1,119 lesion labels (89.28%) with a macro F1 of 0.756. Melanoma recall was 52 of 92 (56.52%). This evaluation counts a repeated lesion once and uses additional views when available. Its accuracy cannot be substituted for the performance on single uploads.
-
-The [aggregate report](../src/inference/web/reference.json) contains the exact counts, bin statistics, cutoffs and intervals used by the offline viewer. The [reproduction steps](../README.md#compare-training-strategies) generate separate local weights and per-photo reports.
 
 ## Previous ResNet-18 baseline
 

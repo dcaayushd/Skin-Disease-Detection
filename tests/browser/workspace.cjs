@@ -169,6 +169,12 @@ async function main() {
     await click("#batch-clear");
     await click('nav a[href="#model"]');
     await visible("#reference-label");
+    for (const [i, stats] of Object.values(report.model.evaluation.per_class).entries()) {
+      const cells = page.locator(".class-metrics tr").nth(i + 1).locator("td");
+      assert.equal(await cells.nth(1).textContent(), stats.true_positives + " / " + stats.support);
+      assert.equal(Number(await cells.nth(2).textContent()), stats.false_negatives);
+      assert.equal(Number(await cells.nth(3).textContent()), stats.false_positives);
+    }
     await capture("model");
     await fits(320);
     assert.ok(

@@ -85,7 +85,13 @@ def main(args):
         std=model.std,
         seed=model.seed,
     )
-    if args.calibrate_to or validation_only:
+    reuse_calibration = getattr(args, "reuse_calibration", False)
+    if reuse_calibration and (
+        not args.calibrate_to or validation_only or not model.calibration or coverage is not None
+        or blend_with or getattr(args, "tta", False)
+    ):
+        raise ValueError("Reuse requires an unchanged calibrated model and a new output path.")
+    if (args.calibrate_to or validation_only) and not reuse_calibration:
         if coverage is None and model.review_policy:
             coverage = model.review_policy["target"]
         print(
@@ -220,6 +226,8 @@ def main(args):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description='Evaluate Skin Disease Detection Model')
 
+    parser.add_argument("--reuse-calibration", action="store_true",
+                        help="Keep fitted temperature and review cutoffs when adding test results.")
     parser.add_argument('--model', type=str, required=True, help='Path to model checkpoint')
     parser.add_argument(
         "--reference-json",

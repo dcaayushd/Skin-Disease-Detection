@@ -34,7 +34,7 @@ from src.models.base import atomic_save
 from src.models.runtime import load_checkpoint, resolve_device
 from src.models.views import view_logits
 
-ENCODER = "vit_base_patch14_dinov2.lvd142m"
+from src.models.balanced import ENCODER
 
 
 def digest(path):
